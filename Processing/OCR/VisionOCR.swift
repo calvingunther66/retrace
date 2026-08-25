@@ -681,6 +681,23 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// ~40x the <500ms performance target, so it only fires on a genuine hang.
     private static let ocrRequestTimeoutSeconds: TimeInterval = 20
 
+    /// Trips after 2 *consecutive* watchdog timeouts, bounding the worst-case
+    /// thread/memory leak from a wedged Vision internal queue to 2 abandoned
+    /// threads total (per process lifetime) instead of one per OCR attempt
+    /// forever. See OCRCircuitBreaker's doc comment for the full incident
+    /// this addresses (300+ leaked threads, ~40GB RAM in production).
+    private static let circuitBreaker = OCRCircuitBreaker(threshold: 2)
+
+    /// Whether Vision OCR has been permanently disabled for this process
+    /// after repeated hangs. Exposed so callers (e.g. FrameProcessingQueue)
+    /// can check cheaply without provoking another failed attempt; recovery
+    /// requires restarting the app, since the underlying wedge is inside
+    /// Vision's own private framework state, not anything this process can
+    /// reset on its own.
+    public static var isPermanentlyDegraded: Bool {
+        circuitBreaker.isOpen
+    }
+
     /// Runs `handler.perform([request])` off the calling (Swift concurrency
     /// cooperative pool) thread and bounds how long the caller waits for it.
     /// On timeout, `request.cancel()` is issued (Vision's supported mechanism
@@ -688,11 +705,26 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// worker can move on; the abandoned call keeps running to completion on
     /// its own dedicated queue rather than continuing to occupy a cooperative
     /// pool thread other async work across the app depends on.
+    ///
+    /// IMPORTANT: `request.cancel()` does not unblock a thread already stuck
+    /// inside Vision's internal `VNControlledCapacityTasksQueue` -- it only
+    /// stops the caller from waiting on it. Each timeout is a real, permanent
+    /// leak of one thread plus its retained image buffer. circuitBreaker
+    /// exists specifically to bound how many times that can happen.
     private static func performWithWatchdog(
         request: VNRecognizeTextRequest,
         handler: VNImageRequestHandler,
         timeoutSeconds: TimeInterval
     ) throws {
+        guard !circuitBreaker.isOpen else {
+            throw ProcessingError.ocrFailed(
+                underlying: "OCR circuit breaker open: Vision text recognition hung "
+                    + "\(circuitBreaker.threshold) times in a row and appears permanently "
+                    + "wedged in this process. OCR is paused to stop leaking threads/memory; "
+                    + "restart the app to recover."
+            )
+        }
+
         let doneSemaphore = DispatchSemaphore(value: 0)
         let resultLock = NSLock()
         var performError: Error?
@@ -713,14 +745,29 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
 
         guard doneSemaphore.wait(timeout: .now() + timeoutSeconds) == .success else {
             request.cancel()
-            Log.warning(
-                "[VisionOCR] Request exceeded \(Int(timeoutSeconds))s and was cancelled; frame will be retried",
-                category: .processing
-            )
+            let justTripped = circuitBreaker.recordTimeout()
+            if justTripped {
+                Log.error(
+                    "[VisionOCR] Circuit breaker OPEN after \(circuitBreaker.threshold) consecutive "
+                        + "\(Int(timeoutSeconds))s timeouts -- Vision text recognition appears permanently "
+                        + "wedged. OCR is now paused for the rest of this process's lifetime to stop leaking "
+                        + "threads/memory. Restart the app to recover.",
+                    category: .processing
+                )
+            } else {
+                Log.warning(
+                    "[VisionOCR] Request exceeded \(Int(timeoutSeconds))s and was cancelled "
+                        + "(consecutive timeout \(circuitBreaker.consecutiveTimeoutCount)/\(circuitBreaker.threshold)); "
+                        + "frame will be retried",
+                    category: .processing
+                )
+            }
             throw ProcessingError.ocrFailed(
                 underlying: "Vision OCR request timed out after \(Int(timeoutSeconds))s and was cancelled"
             )
         }
+
+        circuitBreaker.recordSuccess()
 
         resultLock.lock()
         let error = performError
