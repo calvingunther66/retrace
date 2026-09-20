@@ -4,6 +4,12 @@ import Foundation
 import SQLCipher
 import Shared
 
+// MARK: - Trace Logging Helpers
+
+private func traceDatabase(_ message: String, file: String = #file, function: String = #function, line: Int = #line) {
+    Log.traceWithContext(message, category: .database, file: file, function: function, line: line)
+}
+
 enum SQLiteRuntimeDiagnostics {
     static func summary(db: OpaquePointer?) -> String {
         let version = String(cString: sqlite3_libversion())
@@ -411,11 +417,11 @@ public actor DatabaseManager: DatabaseProtocol {
 
     public func initialize() async throws {
         guard !isInitialized else { return }
-        Log.debug("[DatabaseManager] initialize() started", category: .database)
+        traceDatabase("[DatabaseManager] initialize() started")
 
         // Expand tilde in path if present
         let expandedPath = NSString(string: databasePath).expandingTildeInPath
-        Log.debug("[DatabaseManager] Expanded path: \(expandedPath)", category: .database)
+        traceDatabase("[DatabaseManager] Expanded path: \(expandedPath)")
 
         // Create parent directory if needed (unless in-memory)
         // Check for both ":memory:" and URI-based in-memory databases (file:xxx?mode=memory)
@@ -438,7 +444,7 @@ public actor DatabaseManager: DatabaseProtocol {
         // Use sqlite3_open_v2 with SQLITE_OPEN_URI to support URI filenames like:
         // file:memdb_xxx?mode=memory&cache=private for unique in-memory databases
         // SQLITE_OPEN_FULLMUTEX enables thread-safe serialized access mode
-        Log.debug("[DatabaseManager] Opening database...", category: .database)
+        traceDatabase("[DatabaseManager] Opening database...")
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(expandedPath, &db, flags, nil) == SQLITE_OK else {
             let errorMsg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
@@ -449,7 +455,7 @@ public actor DatabaseManager: DatabaseProtocol {
         if let db = db {
             sqlite3_busy_timeout(db, 5_000)
         }
-        Log.debug("[DatabaseManager] Database opened successfully", category: .database)
+        traceDatabase("[DatabaseManager] Database opened successfully")
         SQLiteRuntimeDiagnostics.log(label: "DatabaseManager/open", db: db)
 
         // Set encryption key (SQLCipher) if encryption is enabled and not in-memory
@@ -458,19 +464,19 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         // Enable foreign keys and WAL mode
-        Log.debug("[DatabaseManager] Executing pragmas...", category: .database)
+        traceDatabase("[DatabaseManager] Executing pragmas...")
         try executePragmas()
-        Log.debug("[DatabaseManager] Pragmas executed", category: .database)
+        traceDatabase("[DatabaseManager] Pragmas executed")
 
-        Log.debug("[DatabaseManager] Verifying FTS5 runtime support...", category: .database)
+        traceDatabase("[DatabaseManager] Verifying FTS5 runtime support...")
         try verifyFTS5RuntimeSupport()
-        Log.debug("[DatabaseManager] FTS5 runtime support verified", category: .database)
+        traceDatabase("[DatabaseManager] FTS5 runtime support verified")
 
         // Run migrations
-        Log.debug("[DatabaseManager] Running migrations...", category: .database)
+        traceDatabase("[DatabaseManager] Running migrations...")
         let migrationRunner = MigrationRunner(db: db!)
         try await migrationRunner.runMigrations()
-        Log.debug("[DatabaseManager] Migrations complete", category: .database)
+        traceDatabase("[DatabaseManager] Migrations complete")
 
         try FrameQueries.ensureInPageURLSchema(db: db!)
         Log.debug("[DatabaseManager] In-page URL schema verified", category: .database)

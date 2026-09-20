@@ -5,6 +5,12 @@ import Database
 import Search
 import ImageIO
 
+// MARK: - Trace Logging Helpers
+
+private func traceProcessing(_ message: String, file: String = #file, function: String = #function, line: Int = #line) {
+    Log.traceWithContext(message, category: .processing, file: file, function: function, line: line)
+}
+
 public enum PendingRewriteDeferralReason: String, Sendable, Equatable {
     case timelineInteraction
     case rewriteAlreadyInProgress
@@ -633,9 +639,8 @@ public actor FrameProcessingQueue {
             }
         }
 
-        Log.info(
-            "[Queue] Power config updated: ocrEnabled=\(ocrEnabled), pauseOnBattery=\(pauseOnBattery), pauseOnLowPowerMode=\(pauseOnLowPowerMode), isLowPowerModeEnabled=\(isLowPowerModeEnabled), power=\(currentPowerSource), maxFPS=\(maxFPS), workers=\(workers.count), priority=\(taskPriority), paused=\(isPausedForPowerState)",
-            category: .processing
+        traceProcessing(
+            "[Queue] Power config updated: ocrEnabled=\(ocrEnabled), pauseOnBattery=\(pauseOnBattery), pauseOnLowPowerMode=\(pauseOnLowPowerMode), isLowPowerModeEnabled=\(isLowPowerModeEnabled), power=\(currentPowerSource), maxFPS=\(maxFPS), workers=\(workers.count), priority=\(taskPriority), paused=\(isPausedForPowerState)"
         )
     }
 
@@ -651,13 +656,13 @@ public actor FrameProcessingQueue {
                 }
                 workers.append(task)
             }
-            Log.info("[Queue] Scaled up workers: \(current) → \(desired)", category: .processing)
+            traceProcessing("[Queue] Scaled up workers: \(current) → \(desired)")
         } else if desired < current {
             // Cancel excess workers from the end
             for _ in desired..<current {
                 workers.removeLast().cancel()
             }
-            Log.info("[Queue] Scaled down workers: \(current) → \(desired)", category: .processing)
+            traceProcessing("[Queue] Scaled down workers: \(current) → \(desired)")
         }
     }
 
@@ -677,27 +682,27 @@ public actor FrameProcessingQueue {
             }
             workers.append(task)
         }
-        Log.info("[Queue] Restarted \(count) workers with priority \(priority)", category: .processing)
+        traceProcessing("[Queue] Restarted \(count) workers with priority \(priority)")
     }
 
     /// Check if OCR should be processed for a specific bundle ID
     private func shouldProcessOCR(forBundleID bundleID: String?) -> Bool {
         guard let bundleID = bundleID else {
-            Log.debug("[Queue-Filter] bundleID is nil, allowing OCR", category: .processing)
+            traceProcessing("[Queue-Filter] bundleID is nil, allowing OCR")
             return true
         }
 
         // If inclusion list is set (onlyTheseApps mode), only process those apps
         if !ocrIncludedBundleIDs.isEmpty {
             let allowed = ocrIncludedBundleIDs.contains(bundleID)
-            Log.debug("[Queue-Filter] Include mode: bundleID=\(bundleID), allowed=\(allowed), includedApps=\(ocrIncludedBundleIDs)", category: .processing)
+            traceProcessing("[Queue-Filter] Include mode: bundleID=\(bundleID), allowed=\(allowed), includedApps=\(ocrIncludedBundleIDs)")
             return allowed
         }
 
         // Otherwise, process all except excluded apps
         let allowed = !ocrExcludedBundleIDs.contains(bundleID)
         if !ocrExcludedBundleIDs.isEmpty {
-            Log.debug("[Queue-Filter] Exclude mode: bundleID=\(bundleID), allowed=\(allowed), excludedApps=\(ocrExcludedBundleIDs)", category: .processing)
+            traceProcessing("[Queue-Filter] Exclude mode: bundleID=\(bundleID), allowed=\(allowed), excludedApps=\(ocrExcludedBundleIDs)")
         }
         return allowed
     }
@@ -729,9 +734,8 @@ public actor FrameProcessingQueue {
         rewriteResumeTask = nil
 
         if isRewriteSchedulingSuspended {
-            Log.info(
-                "[Queue-Rewrite] Suspended pending segment rewrites (\(trigger)); timelineVisible=\(isRewriteTimelineVisible), scrubbing=\(isRewriteTimelineScrubbing)",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Suspended pending segment rewrites (\(trigger)); timelineVisible=\(isRewriteTimelineVisible), scrubbing=\(isRewriteTimelineScrubbing)"
             )
             return
         }
@@ -743,9 +747,8 @@ public actor FrameProcessingQueue {
             await self.resumePendingRedactionsAfterInteractiveTimeline(trigger: trigger)
         }
 
-        Log.debug(
-            "[Queue-Rewrite] Scheduling pending segment rewrite resume in \(delayNs / 1_000_000)ms (\(trigger))",
-            category: .processing
+        traceProcessing(
+            "[Queue-Rewrite] Scheduling pending segment rewrite resume in \(delayNs / 1_000_000)ms (\(trigger))"
         )
     }
 
@@ -784,9 +787,8 @@ public actor FrameProcessingQueue {
             )
             guard !pendingVideoIDs.isEmpty else { return true }
 
-            Log.info(
-                "[Queue-Rewrite] Startup recovery found \(pendingVideoIDs.count) video(s) with pending rewrites (\(trigger))",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Startup recovery found \(pendingVideoIDs.count) video(s) with pending rewrites (\(trigger))"
             )
 
             for videoID in pendingVideoIDs {
@@ -797,16 +799,14 @@ public actor FrameProcessingQueue {
                         includeRetryableFailures: true
                     )
                 } catch {
-                    Log.error(
-                        "[Queue-Rewrite] Startup recovery failed for video \(videoID): \(error.localizedDescription)",
-                        category: .processing
+                    traceProcessing(
+                        "[Queue-Rewrite] Startup recovery failed for video \(videoID): \(error.localizedDescription)"
                     )
                 }
             }
         } catch {
-            Log.error(
-                "[Queue-Rewrite] Failed to scan pending rewrites on startup: \(error.localizedDescription)",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Failed to scan pending rewrites on startup: \(error.localizedDescription)"
             )
         }
 
@@ -832,9 +832,8 @@ public actor FrameProcessingQueue {
             )
             guard !pendingVideoIDs.isEmpty else { return }
 
-            Log.info(
-                "[Queue-Rewrite] Draining \(pendingVideoIDs.count) pending rewrite video(s), includeRetryableFailures=\(includeRetryableFailures), trigger=\(trigger)",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Draining \(pendingVideoIDs.count) pending rewrite video(s), includeRetryableFailures=\(includeRetryableFailures), trigger=\(trigger)"
             )
 
             for videoID in pendingVideoIDs {
@@ -845,16 +844,14 @@ public actor FrameProcessingQueue {
                         includeRetryableFailures: includeRetryableFailures
                     )
                 } catch {
-                    Log.error(
-                        "[Queue-Rewrite] Pending rewrite drain failed for video \(videoID): \(error.localizedDescription), trigger=\(trigger)",
-                        category: .processing
+                    traceProcessing(
+                        "[Queue-Rewrite] Pending rewrite drain failed for video \(videoID): \(error.localizedDescription), trigger=\(trigger)"
                     )
                 }
             }
         } catch {
-            Log.error(
-                "[Queue-Rewrite] Failed to scan pending rewrites for drain: \(error.localizedDescription), trigger=\(trigger)",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Failed to scan pending rewrites for drain: \(error.localizedDescription), trigger=\(trigger)"
             )
         }
     }
@@ -862,9 +859,8 @@ public actor FrameProcessingQueue {
     private func schedulePendingRewriteRedrainIfNeeded(for videoID: Int64) {
         guard rewriteVideosNeedingRedrain.remove(videoID) != nil else { return }
 
-        Log.debug(
-            "[Queue-Rewrite] Scheduling follow-up rewrite drain after active rewrite finished for video \(videoID)",
-            category: .processing
+        traceProcessing(
+            "[Queue-Rewrite] Scheduling follow-up rewrite drain after active rewrite finished for video \(videoID)"
         )
 
         Task {
@@ -950,15 +946,13 @@ public actor FrameProcessingQueue {
                         isAutomaticRetryOfFailedRewrite: true
                     )
                     if case .deferred(let reason) = outcome {
-                        Log.debug(
-                            "[Queue-Rewrite] Retryable failed rewrite for video \(videoID) deferred during retry drain: \(reason.rawValue)",
-                            category: .processing
+                        traceProcessing(
+                            "[Queue-Rewrite] Retryable failed rewrite for video \(videoID) deferred during retry drain: \(reason.rawValue)"
                         )
                     }
                 } catch {
-                    Log.error(
-                        "[Queue-Rewrite] Retryable failed rewrite retry failed for video \(videoID): \(error.localizedDescription), trigger=\(trigger)",
-                        category: .processing
+                    traceProcessing(
+                        "[Queue-Rewrite] Retryable failed rewrite retry failed for video \(videoID): \(error.localizedDescription), trigger=\(trigger)"
                     )
                 }
             }
@@ -977,9 +971,8 @@ public actor FrameProcessingQueue {
                 scheduleRetryableRewriteRetry(trigger: "\(trigger)-remaining")
             }
         } catch {
-            Log.error(
-                "[Queue-Rewrite] Failed to drain retryable failed rewrites: \(error.localizedDescription), trigger=\(trigger)",
-                category: .processing
+            traceProcessing(
+                "[Queue-Rewrite] Failed to drain retryable failed rewrites: \(error.localizedDescription), trigger=\(trigger)"
             )
             scheduleRetryableRewriteRetry(trigger: "\(trigger)-scan-failed")
         }
@@ -1055,7 +1048,7 @@ public actor FrameProcessingQueue {
 
         startMemoryReporting()
 
-        Log.info("[Queue] Started \(workers.count) workers (priority=\(priority))", category: .processing)
+        traceProcessing("[Queue] Started \(workers.count) workers (priority=\(priority))")
     }
 
     /// Stop processing workers
@@ -1064,7 +1057,7 @@ public actor FrameProcessingQueue {
 
         isRunning = false
 
-        Log.info("[Queue] Stopping workers...", category: .processing)
+        traceProcessing("[Queue] Stopping workers...")
 
         for worker in workers {
             worker.cancel()
@@ -1088,12 +1081,12 @@ public actor FrameProcessingQueue {
             kind: "worker-pool"
         )
 
-        Log.info("[Queue] Workers stopped", category: .processing)
+        traceProcessing("[Queue] Workers stopped")
     }
 
     /// Worker loop - processes frames from queue
     private func runWorker(id: Int) async {
-        Log.info("[Queue] Worker \(id) STARTED (total workers: \(workers.count))", category: .processing)
+        traceProcessing("[Queue] Worker \(id) STARTED (total workers: \(workers.count))")
 
         // Initial delay to ensure database is fully stable
         // This prevents race conditions on first launch after onboarding
@@ -1162,7 +1155,7 @@ public actor FrameProcessingQueue {
                     totalProcessed += 1
 
                     let elapsed = Date().timeIntervalSince(startTime)
-                    Log.info("[Queue-DIAG] Worker \(id) COMPLETED frame \(queuedFrame.frameID) in \(String(format: "%.2f", elapsed))s", category: .processing)
+                    traceProcessing("[Queue-DIAG] Worker \(id) COMPLETED frame \(queuedFrame.frameID) in \(String(format: "%.2f", elapsed))s")
 
                     // Apply rate limiting delay after successful processing
                     if minDelayBetweenFramesNs > 0 {
@@ -1192,15 +1185,15 @@ public actor FrameProcessingQueue {
                 }
 
             } catch is CancellationError {
-                Log.debug("[Queue] Worker \(id) cancelled", category: .processing)
+                traceProcessing("[Queue] Worker \(id) cancelled")
                 break
             } catch {
-                Log.error("[Queue-DIAG] Worker \(id) error: \(error)", category: .processing)
+                traceProcessing("[Queue-DIAG] Worker \(id) error: \(error)")
                 try? await Task.sleep(for: .nanoseconds(Int64(1_000_000_000)), clock: .continuous) // 1s backoff
             }
         }
 
-        Log.debug("[Queue] Worker \(id) stopped", category: .processing)
+        traceProcessing("[Queue] Worker \(id) stopped")
     }
 
     // MARK: - Frame Processing
@@ -1212,7 +1205,7 @@ public actor FrameProcessingQueue {
 
         // Get frame with video info (includes isVideoFinalized and bundleID in metadata)
         guard let frameWithInfo = try await databaseManager.getFrameWithVideoInfoByID(id: FrameID(value: frameID)) else {
-            Log.error("[Queue-DIAG] Frame \(frameID) not found in database!", category: .processing)
+            traceProcessing("[Queue-DIAG] Frame \(frameID) not found in database!")
             throw DatabaseError.queryFailed(query: "getFrame", underlying: "Frame \(frameID) not found")
         }
         let frameRef = frameWithInfo.frame
@@ -1222,13 +1215,13 @@ public actor FrameProcessingQueue {
         if !shouldProcessOCR(forBundleID: bundleID) {
             // Mark as completed (no OCR needed for this app)
             try await updateFrameProcessingStatus(frameID, status: .completed)
-            Log.debug("[Queue] Frame \(frameID) skipped - app \(bundleID ?? "unknown") excluded from OCR", category: .processing)
+            traceProcessing("[Queue] Frame \(frameID) skipped - app \(bundleID ?? "unknown") excluded from OCR")
             return .skippedByAppFilter
         }
 
         // Get video segment for dimensions (needed for node insertion)
         guard let videoSegment = try await databaseManager.getVideoSegment(id: frameRef.videoID) else {
-            Log.error("[Queue-DIAG] Video segment \(frameRef.videoID.value) not found!", category: .processing)
+            traceProcessing("[Queue-DIAG] Video segment \(frameRef.videoID.value) not found!")
             throw DatabaseError.queryFailed(query: "getVideoSegment", underlying: "Video segment \(frameRef.videoID) not found")
         }
 
@@ -1370,9 +1363,8 @@ public actor FrameProcessingQueue {
                 frameHeight: videoSegment.height
             )
         } catch {
-            Log.warning(
-                "[Queue] Failed to resolve pending in-page metadata for frame \(frameID): \(error.localizedDescription)",
-                category: .processing
+            traceProcessing(
+                "[Queue] Failed to resolve pending in-page metadata for frame \(frameID): \(error.localizedDescription)"
             )
         }
 
@@ -1421,8 +1413,8 @@ public actor FrameProcessingQueue {
             let storageRoot = await storage.getStorageDirectory()
             let videoFullPath = storageRoot.appendingPathComponent(videoSegment.relativePath).path
             if !FileManager.default.fileExists(atPath: videoFullPath) {
-                Log.error("[Queue] Video file not found for frame \(frameID): \(videoFullPath)", category: .processing)
-                Log.error("[Queue] This suggests database/storage path mismatch. Check AppPaths.storageRoot setting.", category: .processing)
+                traceProcessing("[Queue] Video file not found for frame \(frameID): \(videoFullPath)")
+                traceProcessing("[Queue] This suggests database/storage path mismatch. Check AppPaths.storageRoot setting.")
 
                 try await updateFrameProcessingStatus(frameID, status: .failed)
                 await MemoryLedger.endResidualEpoch(residualEpoch)
@@ -1435,7 +1427,7 @@ public actor FrameProcessingQueue {
             )
 
             guard let convertedFrame = try convertJPEGToCapturedFrame(frameData, frameRef: frameRef) else {
-                Log.error("[Queue-DIAG] Frame \(frameID) image conversion failed!", category: .processing)
+                traceProcessing("[Queue-DIAG] Frame \(frameID) image conversion failed!")
                 await MemoryLedger.endResidualEpoch(residualEpoch)
                 throw ProcessingError.imageConversionFailed
             }
@@ -1716,9 +1708,8 @@ public actor FrameProcessingQueue {
             )
         } catch {
             if shouldDeferWALRead(error) {
-                Log.debug(
-                    "[Queue] Frame \(frameID) deferred - WAL source not ready yet (segment \(segmentID.value), index \(frameIndex)): \(error.localizedDescription)",
-                    category: .processing
+                traceProcessing(
+                    "[Queue] Frame \(frameID) deferred - WAL source not ready yet (segment \(segmentID.value), index \(frameIndex)): \(error.localizedDescription)"
                 )
                 return nil
             }

@@ -28,6 +28,7 @@ public enum Log {
         case search = "Search"
         case migration = "Migration"
         case ui = "UI"
+        case trace = "Trace"
 
         fileprivate var logger: Logger {
             Logger(subsystem: Log.subsystem, category: self.rawValue)
@@ -80,6 +81,45 @@ public enum Log {
     }
 
     // MARK: - Log Levels
+
+    /// Trace level - extremely verbose information for deep debugging
+    /// Only appears in Console.app when "Include Debug Messages" is enabled
+    /// Use for high-frequency per-frame/per-operation tracing
+    public static func trace(
+        _ message: String,
+        category: Category = .app,
+        file: String = #file,
+        function: String = #function,
+        line: Int = #line
+    ) {
+        let logger = category.logger
+        logger.debug("\(message, privacy: .public)")
+
+        if printToConsole {
+            printFormatted(level: "TRACE", message: message, category: category, file: file, line: line)
+        }
+    }
+
+    /// Trace level with automatic trace ID from AsyncTaskContext
+    /// Includes trace ID and operation name if available in the current task context
+    public static func traceWithContext(
+        _ message: String,
+        category: Category = .trace,
+        file: String = #file,
+        function: String = #function,
+        line: Int = #line
+    ) {
+        let context = AsyncTaskContext.current
+        let traceInfo = context.map { "[\($0.traceID)] [\($0.operationName)] " } ?? ""
+        let fullMessage = "\(traceInfo)\(message)"
+        
+        let logger = category.logger
+        logger.debug("\(fullMessage, privacy: .public)")
+
+        if printToConsole {
+            printFormatted(level: "TRACE", message: fullMessage, category: category, file: file, line: line)
+        }
+    }
 
     /// Debug level - verbose information for development
     /// Only appears in Console.app when "Include Debug Messages" is enabled
@@ -202,6 +242,20 @@ public enum Log {
         return result
     }
 
+    /// Trace-level measure for detailed performance tracing
+    public static func traceMeasure<T>(
+        _ operation: String,
+        category: Category = .trace,
+        block: () throws -> T
+    ) rethrows -> T {
+        let start = CFAbsoluteTimeGetCurrent()
+        let result = try block()
+        let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+
+        traceWithContext("\(operation) completed in \(String(format: "%.2f", elapsed))ms", category: category)
+        return result
+    }
+
     /// Async version of measure
     public static func measureAsync<T>(
         _ operation: String,
@@ -213,6 +267,20 @@ public enum Log {
         let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
 
         debug("\(operation) completed in \(String(format: "%.2f", elapsed))ms", category: category)
+        return result
+    }
+
+    /// Async trace-level measure for detailed performance tracing
+    public static func traceMeasureAsync<T>(
+        _ operation: String,
+        category: Category = .trace,
+        block: () async throws -> T
+    ) async rethrows -> T {
+        let start = CFAbsoluteTimeGetCurrent()
+        let result = try await block()
+        let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+
+        traceWithContext("\(operation) completed in \(String(format: "%.2f", elapsed))ms", category: category)
         return result
     }
 
