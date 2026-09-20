@@ -1428,8 +1428,14 @@ struct BrowserURLExtractor: Sendable {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", source]
+        if let helperURL = resolveAppleScriptHelperURL() {
+            process.executableURL = helperURL
+            process.arguments = [source]
+        } else {
+            Log.warning("[AppleScript] [\(browserBundleID)] [\(scriptLabel)] Bundled AppleScript helper not found, falling back to /usr/bin/osascript (will show a Dock icon flash)", category: .capture)
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", source]
+        }
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -1532,6 +1538,31 @@ struct BrowserURLExtractor: Sendable {
             completedWithoutTimeout: true,
             elapsedMs: elapsedMs()
         )
+    }
+
+    /// Resolves the bundled `RetraceAppleScriptHelper` used to run AppleScript without spawning
+    /// the bare `/usr/bin/osascript` binary directly (see `Capture/AppleScriptHelper/main.swift`
+    /// for why: osascript has no Info.plist, so LaunchServices/RunningBoard can't tell it should
+    /// be treated as non-interactive, and a transient Dock tile appears for it on every call).
+    /// Falls back to `nil` (callers fall back to plain osascript) if the app bundle is missing the
+    /// helper, so older/incomplete bundles degrade gracefully instead of breaking entirely.
+    private static func resolveAppleScriptHelperURL() -> URL? {
+        let bundledURL = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Library/Helpers/RetraceAppleScriptHelper")
+        if FileManager.default.isExecutableFile(atPath: bundledURL.path) {
+            return bundledURL
+        }
+
+        #if DEBUG
+        let devCandidate = URL(fileURLWithPath: CommandLine.arguments[0])
+            .deletingLastPathComponent()
+            .appendingPathComponent("RetraceAppleScriptHelper")
+        if FileManager.default.isExecutableFile(atPath: devCandidate.path) {
+            return devCandidate
+        }
+        #endif
+
+        return nil
     }
 
     private static func parseAppleScriptFailureCode(from stderr: String) -> Int? {
