@@ -2423,6 +2423,105 @@ public actor DatabaseManager: DatabaseProtocol {
         try NodeQueries.deleteByFrameID(db: db, frameID: frameID)
     }
 
+    // MARK: - Archive Tier Operations (spike, V20)
+
+    public func getArchivableFrames(olderThanMs: Int64, limit: Int) async throws -> [ArchiveQueries.ArchivableFrame] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.getArchivableFrames(db: db, olderThanMs: olderThanMs, limit: limit)
+    }
+
+    public func insertArchiveBucket(bucketID: String, startDate: Int64, endDate: Int64, status: String, createdAt: Int64) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try ArchiveQueries.insertBucket(db: db, bucketID: bucketID, startDate: startDate, endDate: endDate, status: status, createdAt: createdAt)
+    }
+
+    public func updateArchiveBucketAfterUpload(
+        bucketID: String,
+        status: String,
+        cloudRelativePath: String,
+        originalByteSize: Int64,
+        compressedByteSize: Int64
+    ) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try ArchiveQueries.updateBucketAfterUpload(
+            db: db,
+            bucketID: bucketID,
+            status: status,
+            cloudRelativePath: cloudRelativePath,
+            originalByteSize: originalByteSize,
+            compressedByteSize: compressedByteSize
+        )
+    }
+
+    public func recordArchiveMembership(frameIDs: [FrameID], bucketID: String) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try ArchiveQueries.insertMembership(db: db, frameIDs: frameIDs, bucketID: bucketID)
+    }
+
+    public func upsertArchiveEmbedding(
+        bucketID: String,
+        vector: Data,
+        dimension: Int,
+        summary: String?,
+        embeddedAt: Int64
+    ) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try ArchiveQueries.upsertEmbedding(db: db, bucketID: bucketID, vector: vector, dimension: dimension, summary: summary, embeddedAt: embeddedAt)
+    }
+
+    public func getAllArchiveEmbeddings() async throws -> [ArchiveQueries.IndexedBucket] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.getAllEmbeddings(db: db)
+    }
+
+    // MARK: - Archive Tier: reclaiming local storage (writer, gated -- see ArchiveManager.reclaimLocalStorage)
+
+    public func getFrameIDsForArchiveBucket(bucketID: String) async throws -> [FrameID] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.getFrameIDsForBucket(db: db, bucketID: bucketID)
+    }
+
+    public func getArchiveBucketStatus(bucketID: String) async throws -> String? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.getBucketStatus(db: db, bucketID: bucketID)
+    }
+
+    /// Video IDs where every frame is archived and therefore safe to delete
+    /// locally. Read-only query -- does not delete anything itself.
+    public func getFullyArchivedVideoIDs(frameIDs: [FrameID]) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.getFullyArchivedVideoIDs(db: db, frameIDs: frameIDs)
+    }
+
+    /// Deletes frame rows (and cascaded node rows) for a video whose every
+    /// frame is already archived. Does not delete the video row or file --
+    /// callers do that separately via deleteVideoSegment/StorageManager.
+    @discardableResult
+    public func deleteFramesForFullyArchivedVideo(videoID: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try ArchiveQueries.deleteFramesForVideo(db: db, videoID: videoID)
+    }
+
     // MARK: - FTS Content Operations (Rewind-compatible)
 
     public func indexFrameText(

@@ -6,6 +6,7 @@ import Capture
 import Processing
 import Search
 import Migration
+import Archive
 import SQLCipher
 
 /// Dependency injection container for all app services
@@ -31,6 +32,11 @@ public actor ServiceContainer {
     public let modelManager: ModelManager
     nonisolated public let onboardingManager: OnboardingManager
     public let retentionManager: RetentionManager
+    /// Spike: iCloud archive tier + on-device semantic recall. Disabled by
+    /// default (ArchiveConfig.default reads "archiveEnabled", defaulting to
+    /// false) -- inert unless a developer explicitly turns it on.
+    public let archiveManager: ArchiveManager
+    public let archiveRecall: ArchiveRecall
     public var dataAdapter: DataAdapter?
     public var processingQueue: FrameProcessingQueue?
 
@@ -143,6 +149,14 @@ public actor ServiceContainer {
             search: search
         )
 
+        // Archive tier (spike): disabled by default, see ArchiveConfig.default
+        self.archiveManager = ArchiveManager(
+            database: database,
+            storage: storage,
+            config: .default
+        )
+        self.archiveRecall = ArchiveRecall(database: database, config: .default)
+
         Log.info("ServiceContainer created", category: .app)
     }
 
@@ -219,6 +233,14 @@ public actor ServiceContainer {
             storage: storage,
             search: search
         )
+
+        // Archive tier (spike): disabled by default, see ArchiveConfig.default
+        self.archiveManager = ArchiveManager(
+            database: database,
+            storage: storage,
+            config: .default
+        )
+        self.archiveRecall = ArchiveRecall(database: database, config: .default)
 
         Log.info("ServiceContainer created (in-memory mode)", category: .app)
     }
@@ -357,6 +379,10 @@ public actor ServiceContainer {
         // 10. Start retention manager (runs periodic cleanup based on user settings)
         await retentionManager.start()
         Log.info("✓ Retention manager started", category: .app)
+
+        // 11. Start archive manager (no-op unless archiveEnabled is set -- see ArchiveConfig.default)
+        await archiveManager.start()
+        Log.info("✓ Archive manager started", category: .app)
 
         // Capture is initialized when startCapture() is called
 
@@ -675,6 +701,10 @@ public actor ServiceContainer {
         await retentionManager.stop()
         Log.info("✓ Retention manager stopped", category: .app)
 
+        // Stop archive manager
+        await archiveManager.stop()
+        Log.info("✓ Archive manager stopped", category: .app)
+
         // Shutdown DataAdapter (disconnects all sources)
         await dataAdapter?.shutdown()
         closeOwnedRewindConnection()
@@ -834,6 +864,23 @@ extension SearchConfig {
             semanticSearchEnabled: false,  // Semantic search disabled
             defaultResultLimit: 50,
             minimumRelevanceScore: 0.1
+        )
+    }
+}
+
+extension ArchiveConfig {
+    /// Spike default: OFF unless a developer explicitly opts in via
+    /// UserDefaults (never exposed in Settings UI for this prototype).
+    public static var `default`: ArchiveConfig {
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let enabled = defaults.bool(forKey: "archiveEnabled")
+        let ageThresholdDays = defaults.object(forKey: "archiveAgeThresholdDays") as? Int ?? 365
+
+        return ArchiveConfig(
+            ageThresholdDays: ageThresholdDays,
+            cloudRootPath: ArchiveConfig.defaultCloudRootPath,
+            enabled: enabled,
+            maxFramesPerRun: 5000
         )
     }
 }

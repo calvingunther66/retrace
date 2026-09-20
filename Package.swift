@@ -26,6 +26,7 @@ let package = Package(
         .library(name: "Processing", targets: ["Processing"]),
         .library(name: "Search", targets: ["Search"]),
         .library(name: "Migration", targets: ["Migration"]),
+        .library(name: "Archive", targets: ["Archive"]),
         .library(name: "App", targets: ["App"]),
         .library(name: "CrashRecoverySupport", targets: ["CrashRecoverySupport"]),
         .executable(name: "Retrace", targets: ["Retrace"]),
@@ -184,6 +185,27 @@ let package = Package(
             ]
         ),
 
+        // MARK: - Archive module (spike: iCloud archive tier + on-device semantic recall)
+        .target(
+            name: "Archive",
+            dependencies: [
+                "Shared",
+                "Database",
+                "Storage",
+                "Search"
+            ],
+            path: "Archive",
+            exclude: [
+                "Tests",
+                "README.md"
+            ]
+        ),
+        .testTarget(
+            name: "ArchiveTests",
+            dependencies: ["Archive", "Shared", "Database", "Storage"],
+            path: "Archive/Tests"
+        ),
+
         // MARK: - App integration layer
         .target(
             name: "App",
@@ -195,6 +217,7 @@ let package = Package(
                 "Processing",
                 "Search",
                 "Migration",
+                "Archive",
                 .product(name: "SQLCipher", package: "swift-sqlcipher")
             ],
             path: "App",
@@ -281,6 +304,18 @@ let package = Package(
                 .product(name: "SQLCipher", package: "swift-sqlcipher")
             ],
             path: "Sources/QueryRewindApps"
+        ),
+
+        // MARK: - Archive tier spike runner (standalone, avoids the UI target)
+        .executableTarget(
+            name: "ArchiveSpikeRunner",
+            dependencies: [
+                "Shared",
+                "Database",
+                "Storage",
+                "Archive"
+            ],
+            path: "Sources/ArchiveSpikeRunner"
         ),
         .testTarget(
             name: "RetraceTests",

@@ -27,6 +27,7 @@ public enum Log {
         case processing = "Processing"
         case search = "Search"
         case ui = "UI"
+        case archive = "Archive"
 
         fileprivate var logger: Logger {
             Logger(subsystem: Log.subsystem, category: self.rawValue)
