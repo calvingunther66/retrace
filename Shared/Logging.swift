@@ -1434,9 +1434,9 @@ public final class MainThreadWatchdog: @unchecked Sendable {
         lock.unlock()
 
         if elapsed > criticalThreshold {
-            Log.critical("[Watchdog] Main thread BLOCKED for \(String(format: "%.1f", elapsed))s! UI may be frozen. (count=\(currentCount))", category: .ui)
+            Log.critical("[Watchdog] Main thread BLOCKED for \(String(format: "%.1f", elapsed))s! UI may be frozen. (count=\(currentCount) activity=\(LaunchTrace.currentActivity))", category: .ui)
         } else if elapsed > warningThreshold {
-            Log.warning("[Watchdog] Main thread delayed \(String(format: "%.1f", elapsed * 1000))ms (count=\(currentCount))", category: .ui)
+            Log.warning("[Watchdog] Main thread delayed \(String(format: "%.1f", elapsed * 1000))ms (count=\(currentCount) activity=\(LaunchTrace.currentActivity))", category: .ui)
         }
 
         guard elapsed >= autoQuitThreshold else { return }

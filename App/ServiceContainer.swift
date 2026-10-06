@@ -264,10 +264,12 @@ public actor ServiceContainer {
         // 1. Initialize database first (creates schema)
         try await database.initialize()
         Log.info("✓ Database initialized", category: .app)
+        LaunchTrace.mark("services.database")
 
         // 2. Initialize FTS engine (shares same database)
         try await ftsEngine.initialize()
         Log.info("✓ FTS engine initialized", category: .app)
+        LaunchTrace.mark("services.fts")
 
         // 3. Initialize storage (creates directories, loads encryption key)
         try await storage.initialize(config: storageConfig)
@@ -280,6 +282,8 @@ public actor ServiceContainer {
         } else {
             Log.info("✓ Storage initialized", category: .app)
         }
+
+        LaunchTrace.mark("services.storage")
 
         // DIAGNOSTIC: Log critical paths for troubleshooting database/storage mismatches
         Log.info("=== Storage Configuration ===", category: .app)
@@ -319,10 +323,12 @@ public actor ServiceContainer {
             Log.info("✓ Cleared processing queue (frames have no video files)", category: .app)
         }
         Log.info("============================", category: .app)
+        LaunchTrace.mark("services.startupQueueSafetyCheck")
 
         // 4. Initialize processing (sets config)
         try await processing.initialize(config: processingConfig)
         Log.info("✓ Processing initialized", category: .app)
+        LaunchTrace.mark("services.processing")
 
         // ⚠️ RELEASE 2 ONLY - Audio processing initialization commented out
         // // 5. Initialize audio processing (loads whisper.cpp model and connects to database)
@@ -341,6 +347,7 @@ public actor ServiceContainer {
         // 6. Initialize search manager
         try await search.initialize(config: searchConfig)
         Log.info("✓ Search initialized", category: .app)
+        LaunchTrace.mark("services.search")
 
         // 7. Initialize processing queue (workers started after full initialization)
         let queue = FrameProcessingQueue(
@@ -389,14 +396,17 @@ public actor ServiceContainer {
         try await adapter.initialize()
         self.dataAdapter = adapter
         Log.info("✓ DataAdapter initialized", category: .app)
+        LaunchTrace.mark("services.dataAdapter")
 
         // 10. Start retention manager (runs periodic cleanup based on user settings)
         await retentionManager.start()
         Log.info("✓ Retention manager started", category: .app)
+        LaunchTrace.mark("services.retention")
 
         // 10b. Start semantic indexer (opt-in; polls but no-ops unless enabled in Settings)
         await semanticIndexer.start()
         Log.info("✓ Semantic indexer started", category: .app)
+        LaunchTrace.mark("services.semanticIndexer")
 
         // Capture is initialized when startCapture() is called
 
@@ -407,6 +417,7 @@ public actor ServiceContainer {
         // Safe to run anytime since all DB operations go through DatabaseManager actor
         await queue.startWorkers()
         Log.info("✓ Processing queue workers started (\(ProcessingQueueConfig.default.workerCount) workers)", category: .app)
+        LaunchTrace.mark("services.queueWorkers")
     }
 
     /// Register Rewind data source if user has opted in

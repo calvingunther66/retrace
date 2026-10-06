@@ -759,6 +759,7 @@ public actor AppCoordinator {
     public func initialize() async throws {
         Log.info("Initializing AppCoordinator...", category: .app)
         try await services.initialize()
+        LaunchTrace.mark("coordinator.services")
 
         if await services.storage.isWALReady() {
             _ = scheduleCrashRecoveryIfNeeded(
@@ -776,13 +777,16 @@ public actor AppCoordinator {
 
         // Apply power-aware OCR settings
         await applyPowerSettings()
+        LaunchTrace.mark("coordinator.powerSettings")
 
         // Start system-wide resource pressure monitoring (thermal, memory, footprint)
         startResourcePressureObservation()
 
         // Start periodic orphaned video cleanup (runs every 60s)
         startOrphanedVideoCleanup()
+        LaunchTrace.mark("coordinator.resourceMonitors")
         await recordDBStorageSnapshot(reason: "initialize")
+        LaunchTrace.mark("coordinator.dbStorageSnapshot")
         startDBStorageSnapshotTask()
 
         // Log auto-start state for debugging
@@ -791,6 +795,7 @@ public actor AppCoordinator {
 
         // Write structured launch diagnostic snapshot (once per process)
         LaunchDiagnosticReporter.report(databasePath: AppPaths.databasePath)
+        LaunchTrace.mark("coordinator.launchDiagnosticReporter")
 
         Log.event(
             "coordinator.initialized",
