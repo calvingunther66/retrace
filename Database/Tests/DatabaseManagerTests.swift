@@ -2051,6 +2051,61 @@ final class DatabaseManagerTests: XCTestCase {
         XCTAssertEqual(retrieved?.metadata.captureTrigger, .mouse)
     }
 
+    func testGetFramesByIDsMatchesSingleLookupAndSkipsMissingIDs() async throws {
+        let timestamp = Date()
+        let videoID = try await database.insertVideoSegment(VideoSegment(
+            id: VideoSegmentID(value: 0),
+            startTime: timestamp,
+            endTime: timestamp.addingTimeInterval(120),
+            frameCount: 3,
+            fileSizeBytes: 1024,
+            relativePath: "segments/batch-lookup.mp4",
+            width: 1920,
+            height: 1080,
+            source: .native
+        ))
+        let appSegmentID = try await database.insertSegment(
+            bundleID: "com.apple.Safari",
+            startDate: timestamp,
+            endDate: timestamp.addingTimeInterval(120),
+            windowName: "Batch Lookup",
+            browserUrl: nil,
+            type: 0
+        )
+
+        var insertedIDs: [FrameID] = []
+        for index in 0..<3 {
+            let frame = FrameReference(
+                id: FrameID(value: 0),
+                timestamp: timestamp.addingTimeInterval(Double(index) * 2),
+                segmentID: AppSegmentID(value: appSegmentID),
+                videoID: VideoSegmentID(value: videoID),
+                frameIndexInSegment: index,
+                metadata: .empty,
+                source: .native
+            )
+            insertedIDs.append(FrameID(value: try await database.insertFrame(frame)))
+        }
+
+        let missingID = FrameID(value: (insertedIDs.map(\.value).max() ?? 0) + 10_000)
+        // Duplicates and a non-existent ID must both be tolerated.
+        let requested = insertedIDs + [insertedIDs[0], missingID]
+        let batched = try await database.getFrames(ids: requested)
+
+        XCTAssertEqual(Set(batched.keys), Set(insertedIDs))
+        XCTAssertNil(batched[missingID])
+        for id in insertedIDs {
+            let single = try await database.getFrame(id: id)
+            XCTAssertEqual(batched[id]?.segmentID, single?.segmentID)
+            XCTAssertEqual(batched[id]?.videoID, single?.videoID)
+            XCTAssertEqual(batched[id]?.frameIndexInSegment, single?.frameIndexInSegment)
+            XCTAssertEqual(batched[id]?.metadata.windowName, "Batch Lookup")
+        }
+
+        let empty = try await database.getFrames(ids: [])
+        XCTAssertTrue(empty.isEmpty)
+    }
+
     func testInsertFrameLeavesEncodedAtNull() async throws {
         let timestamp = Date()
         let videoSegment = VideoSegment(

@@ -32,6 +32,10 @@ public actor WALManager {
     private var frameOffsetIndexCache: [Int64: WALFrameOffsetIndex] = [:]
     private var frameIDOffsetIndexCache: [Int64: WALFrameIDOffsetIndex] = [:]
     private var writeHandlesByVideoID: [Int64: FileHandle] = [:]
+    /// Latest durable-prefix state per active session, set by `updateDurableVideoState`.
+    /// `appendFrame` re-saves the metadata sidecar from the caller's (stale) `WALSession`,
+    /// so it must fold this in or it would reset the durable fields to their initial 0.
+    private var durableVideoStateByVideoID: [Int64: (readableFrameCount: Int, fileSizeBytes: Int64)] = [:]
     private var debugRawReadOffsetsByVideoID: [Int64: [UInt64]] = [:]
     private static let eagerReadSafetyLimitBytes: Int64 = 512 * 1024 * 1024
     private static let discardableQuarantinePrefix = "quarantined_segment_"
@@ -241,6 +245,10 @@ public actor WALManager {
 
         // Update session metadata
         session.metadata.frameCount += 1
+        if let durable = durableVideoStateByVideoID[session.videoID.value] {
+            session.metadata.durableReadableFrameCount = max(session.metadata.durableReadableFrameCount, durable.readableFrameCount)
+            session.metadata.durableVideoFileSizeBytes = max(session.metadata.durableVideoFileSizeBytes, durable.fileSizeBytes)
+        }
         if session.metadata.width == 0 {
             session.metadata.width = frame.width
             session.metadata.height = frame.height
@@ -289,6 +297,7 @@ public actor WALManager {
         var metadata = try loadMetadata(from: sessionDir)
         let nextReadableFrameCount = max(metadata.durableReadableFrameCount, readableFrameCount)
         let nextDurableVideoFileSizeBytes = max(metadata.durableVideoFileSizeBytes, durableVideoFileSizeBytes)
+        durableVideoStateByVideoID[videoID.value] = (nextReadableFrameCount, nextDurableVideoFileSizeBytes)
 
         guard nextReadableFrameCount != metadata.durableReadableFrameCount
             || nextDurableVideoFileSizeBytes != metadata.durableVideoFileSizeBytes else {
@@ -439,6 +448,7 @@ public actor WALManager {
 
         frameOffsetIndexCache.removeAll()
         frameIDOffsetIndexCache.removeAll()
+        durableVideoStateByVideoID.removeAll()
     }
 
     /// Delete discardable quarantined WAL sessions older than the provided cutoff date.
@@ -479,6 +489,7 @@ public actor WALManager {
                 if let videoIDValue = quarantinedVideoID(for: dir) {
                     frameOffsetIndexCache.removeValue(forKey: videoIDValue)
                     frameIDOffsetIndexCache.removeValue(forKey: videoIDValue)
+                    durableVideoStateByVideoID.removeValue(forKey: videoIDValue)
                 }
             } catch {
                 Log.warning(
@@ -743,6 +754,7 @@ public actor WALManager {
         try FileManager.default.moveItem(at: session.sessionDir, to: destinationURL)
         frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
         frameIDOffsetIndexCache.removeValue(forKey: session.videoID.value)
+        durableVideoStateByVideoID.removeValue(forKey: session.videoID.value)
 
         Log.warning(
             "[WAL] \(disposition.logLabel) session \(session.videoID.value) to \(destinationURL.lastPathComponent): \(reason)",
@@ -1328,6 +1340,7 @@ public actor WALManager {
     }
 
     private func clearSessionCaches(videoIDValue: Int64) {
+        durableVideoStateByVideoID.removeValue(forKey: videoIDValue)
         frameOffsetIndexCache.removeValue(forKey: videoIDValue)
         frameIDOffsetIndexCache.removeValue(forKey: videoIDValue)
         if let handle = writeHandlesByVideoID.removeValue(forKey: videoIDValue) {

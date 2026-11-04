@@ -610,6 +610,13 @@ public actor DatabaseManager: DatabaseProtocol {
         return try FrameQueries.getByID(db: db, id: id)
     }
 
+    public func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference] {
+        guard !ids.isEmpty else { return [:] }
+        return try withTracedDatabaseOperation("get_frames_by_ids") { db in
+            try FrameQueries.getByIDs(db: db, ids: ids)
+        }
+    }
+
     public func getFrames(from startDate: Date, to endDate: Date, limit: Int) async throws -> [FrameReference] {
         try withTracedDatabaseOperation("get_frames_time_range") { db in
             try FrameQueries.getByTimeRange(db: db, from: startDate, to: endDate, limit: limit)

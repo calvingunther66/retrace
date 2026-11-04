@@ -905,6 +905,46 @@ public enum FrameQueries {
         return try parseFrameRow(statement: statement!)
     }
 
+    /// Batched variant of `getByID`: one `IN (...)` query per chunk instead of one query per ID.
+    static func getByIDs(db: OpaquePointer, ids: [FrameID]) throws -> [FrameID: FrameReference] {
+        var result: [FrameID: FrameReference] = [:]
+        let uniqueIDs = Array(Set(ids.map(\.value)))
+        // Stay well under SQLite's bound-variable limit (999 on older builds).
+        let chunkSize = 500
+        var start = 0
+        while start < uniqueIDs.count {
+            let chunk = Array(uniqueIDs[start..<min(start + chunkSize, uniqueIDs.count)])
+            start += chunkSize
+
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let sql = """
+                SELECT f.id, f.createdAt, f.segmentId, f.videoId, f.videoFrameIndex, f.isStarred, f.encodedAt,
+                       f.redactionReason, f.capture_trigger, s.bundleID, s.windowName, s.browserUrl, f.mousePosition
+                FROM frame f
+                LEFT JOIN segment s ON f.segmentId = s.id
+                WHERE f.id IN (\(placeholders));
+                """
+
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(
+                    query: sql,
+                    underlying: String(cString: sqlite3_errmsg(db))
+                )
+            }
+            for (index, value) in chunk.enumerated() {
+                sqlite3_bind_int64(statement, Int32(index + 1), value)
+            }
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let frame = try parseFrameRow(statement: statement!)
+                result[frame.id] = frame
+            }
+        }
+        return result
+    }
+
     // MARK: - Select by Time Range
 
     static func getByTimeRange(

@@ -24,12 +24,10 @@ Processing/
 │   ├── VisionOCRResidualSupport.swift # OCR residual reset tables and reconciliation helpers
 │   ├── VisionOCRWarmUp.swift      # Single-flight cold-start gate for the .accurate model (ANE compile can exceed the 20s watchdog)
 │   ├── FullFrameOCRCache.swift    # Cached full-frame OCR results for region re-OCR
-│   ├── OCRTileCache.swift         # Tile cache support for region OCR
 │   ├── RegionOCRMerger.swift      # Region OCR merge helpers
 │   ├── RegionOCRResult.swift      # Region OCR result/stat models
 │   ├── TileChangeDetector.swift   # Tile-based change detection
 │   ├── TileGridConfig.swift       # Tile grid tuning
-│   └── TileOCRProcessor.swift     # Tile OCR processing helpers
 ├── Accessibility/
 │   ├── AccessibilityService.swift  # AccessibilityProtocol implementation
 │   └── TextElementFilter.swift     # Filter relevant text elements

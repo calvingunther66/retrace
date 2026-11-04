@@ -25,6 +25,10 @@ public protocol DatabaseProtocol: Actor {
     /// Get a frame by ID
     func getFrame(id: FrameID) async throws -> FrameReference?
 
+    /// Get many frames by ID in as few queries as possible. IDs that don't exist are
+    /// simply absent from the result. Prefer this over looping `getFrame(id:)`.
+    func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference]
+
     /// Get frames in a time range
     func getFrames(from startDate: Date, to endDate: Date, limit: Int) async throws -> [FrameReference]
 
@@ -326,6 +330,16 @@ public protocol DatabaseProtocol: Actor {
 // every one of these with a real implementation; a conformer that actually needs CMS behavior
 // should do the same rather than rely on these defaults.
 extension DatabaseProtocol {
+    /// Fallback for conformers without a native batch query; `DatabaseManager` overrides this
+    /// with a single `IN (...)` query per chunk.
+    public func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference] {
+        var result: [FrameID: FrameReference] = [:]
+        for id in ids where result[id] == nil {
+            if let frame = try await getFrame(id: id) { result[id] = frame }
+        }
+        return result
+    }
+
     public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? { nil }
 
     public func getOCRTextForFrame(frameID: Int64) async throws -> (mainText: String, chromeText: String?, title: String?)? { nil }

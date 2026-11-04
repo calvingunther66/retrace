@@ -211,9 +211,10 @@ public actor SearchManager: SearchProtocol {
 
         // Convert FTS matches to SearchResults
         var results: [SearchResult] = []
+        // One batched lookup for segment info instead of one query per match.
+        let framesByID = try await database.getFrames(ids: mergedMatches.map { $0.0.frameID })
         for (match, matchSource) in mergedMatches {
-            // Get frame reference to get segment info
-            if let frame = try await database.getFrame(id: match.frameID) {
+            if let frame = framesByID[match.frameID] {
                 // ⚠️ RELEASE 2 ONLY - Use simple matched text extraction for Release 1
                 let matchedText = match.snippet.components(separatedBy: " ").prefix(5).joined(separator: " ")
 
