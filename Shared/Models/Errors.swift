@@ -254,6 +254,8 @@ public enum SearchError: RetraceError {
     case indexNotReady
     case embeddingFailed(underlying: String)
     case modelLoadFailed(modelName: String)
+    /// A search/read ran past its deadline and was abandoned or interrupted (distinct from "no matches").
+    case timeout(operation: String, afterMs: Int)
 
     public var errorCode: String {
         switch self {
@@ -261,6 +263,7 @@ public enum SearchError: RetraceError {
         case .indexNotReady: return "SEARCH_002"
         case .embeddingFailed: return "SEARCH_003"
         case .modelLoadFailed: return "SEARCH_004"
+        case .timeout: return "SEARCH_005"
         }
     }
 
@@ -274,6 +277,8 @@ public enum SearchError: RetraceError {
             return "Text embedding failed: \(underlying)"
         case .modelLoadFailed(let modelName):
             return "Failed to load ML model: \(modelName)"
+        case .timeout(let operation, let afterMs):
+            return "Search timed out after \(afterMs) ms: \(operation)"
         }
     }
 }

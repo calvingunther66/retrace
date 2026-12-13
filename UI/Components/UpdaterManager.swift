@@ -102,15 +102,35 @@ public final class UpdaterManager: NSObject, ObservableObject {
         restoreWhatsNewPromptState()
     }
 
+    /// Determine whether Sparkle should be initialized for the current build.
+    /// Both debug builds and local dev builds (`RetraceIsDevBuild = true`) must skip Sparkle
+    /// so auto-updates cannot overwrite a locally signed dev app.
+    static func shouldInitializeUpdater(isDebugBuild: Bool, isDevBuild: Bool) -> Bool {
+        !isDebugBuild && !isDevBuild
+    }
+
     /// Initialize the Sparkle updater
     /// Call this after the app has finished launching
     public func initialize() {
-        // Skip updater in debug builds
         #if DEBUG
-        Log.info("[UpdaterManager] Skipping updater initialization in DEBUG mode", category: .app)
-        canCheckForUpdates = false
-        return
+        let isDebugBuild = true
         #else
+        let isDebugBuild = false
+        #endif
+
+        let isDevBuild = BuildInfo.isDevBuild
+        guard Self.shouldInitializeUpdater(isDebugBuild: isDebugBuild, isDevBuild: isDevBuild) else {
+            Log.info(
+                "[UpdaterManager] Skipping Sparkle updater initialization (isDebugBuild=\(isDebugBuild), isDevBuild=\(isDevBuild))",
+                category: .app
+            )
+            canCheckForUpdates = false
+            automaticUpdateChecksEnabled = false
+            automaticallyDownloadsUpdatesEnabled = false
+            clearPendingAutoUpdateState()
+            return
+        }
+
         // Create the updater controller
         // startingUpdater: true - starts automatic update checks
         // updaterDelegate: self - receive update lifecycle callbacks for changelog refreshes
@@ -136,7 +156,6 @@ public final class UpdaterManager: NSObject, ObservableObject {
         if !canCheckForUpdates {
             Log.warning("[UpdaterManager] Update checking is not available. Check SUFeedURL and SUPublicEDKey in Info.plist", category: .app)
         }
-        #endif
     }
 
     // MARK: - Public Methods

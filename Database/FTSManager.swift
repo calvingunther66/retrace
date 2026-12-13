@@ -10,16 +10,29 @@ public actor FTSManager: FTSProtocol {
 
     private var db: OpaquePointer?
     private let databasePath: String
+    private let accessMode: AccessMode
+
+    /// How the FTS connection opens the database file.
+    public enum AccessMode: Sendable, Equatable {
+        /// Read-write, creating the file if missing. The app's long-standing behavior (the default).
+        case readWrite
+        /// `SQLITE_OPEN_READONLY` without `SQLITE_OPEN_CREATE`, for search-only callers such as the CLI
+        /// reading a snapshot. A missing file fails to open instead of becoming an empty database, and
+        /// `rebuildIndex()` / `optimizeIndex()` fail with a clear error instead of attempting to write.
+        case readOnly
+    }
 
     // MARK: - Initialization
 
-    public init(databasePath: String) {
+    public init(databasePath: String, accessMode: AccessMode = .readWrite) {
         self.databasePath = databasePath
+        self.accessMode = accessMode
     }
 
     /// Convenience initializer for in-memory database (testing)
     public init() {
         self.databasePath = ":memory:"
+        self.accessMode = .readWrite
     }
 
     /// Initialize the FTS manager (opens existing database connection)
@@ -28,10 +41,23 @@ public actor FTSManager: FTSProtocol {
 
         // Use sqlite3_open_v2 with SQLITE_OPEN_URI to support URI filenames like:
         // file:memdb_xxx?mode=memory&cache=shared (used by tests to share one in-memory DB)
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+        let flags: Int32
+        switch accessMode {
+        case .readWrite:
+            flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+        case .readOnly:
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+        }
         guard sqlite3_open_v2(expandedPath, &db, flags, nil) == SQLITE_OK else {
             let errorMsg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
+            // A failed open still allocates a handle that must be released.
+            sqlite3_close_v2(db)
+            db = nil
             throw DatabaseError.connectionFailed(underlying: errorMsg)
+        }
+        if accessMode == .readOnly, let db {
+            // Search-only callers may race the app's writer; wait briefly instead of failing instantly.
+            sqlite3_busy_timeout(db, 5_000)
         }
 
         SQLiteRuntimeDiagnostics.log(label: "FTSManager/open", db: db)
@@ -386,6 +412,12 @@ public actor FTSManager: FTSProtocol {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
         }
+        guard accessMode == .readWrite else {
+            throw DatabaseError.queryFailed(
+                query: "searchRanking rebuild",
+                underlying: "FTS manager was opened read-only"
+            )
+        }
 
         // Rebuild the FTS index from scratch
         let sql = "INSERT INTO searchRanking(searchRanking) VALUES('rebuild');"
@@ -404,6 +436,12 @@ public actor FTSManager: FTSProtocol {
     public func optimizeIndex() async throws {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
+        }
+        guard accessMode == .readWrite else {
+            throw DatabaseError.queryFailed(
+                query: "searchRanking optimize",
+                underlying: "FTS manager was opened read-only"
+            )
         }
 
         // Optimize the FTS index (merge segments)

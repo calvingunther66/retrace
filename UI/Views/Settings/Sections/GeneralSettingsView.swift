@@ -145,7 +145,11 @@ extension SettingsView {
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
 
-                    if let lastCheck = UpdaterManager.shared.lastUpdateCheckDate {
+                    if BuildInfo.isDevBuild {
+                        Text("Disabled in local dev builds")
+                            .font(.retraceMeta)
+                            .foregroundColor(.retraceMuted)
+                    } else if let lastCheck = UpdaterManager.shared.lastUpdateCheckDate {
                         Text("Last checked: \(lastCheck.formatted(date: .abbreviated, time: .shortened))")
                             .font(.retraceMeta)
                             .foregroundColor(.retraceMuted)
@@ -173,12 +177,14 @@ extension SettingsView {
                 subtitle: "Check for new updates in the background",
                 isOn: $updaterManager.automaticUpdateChecksEnabled
             )
+            .disabled(!updaterManager.canCheckForUpdates)
 
             ModernToggleRow(
                 title: "Automatically Download and Install Updates",
                 subtitle: "Download and install updates in the background",
                 isOn: $updaterManager.automaticallyDownloadsUpdatesEnabled
             )
+            .disabled(!updaterManager.canCheckForUpdates)
         }
     }
 

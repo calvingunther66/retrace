@@ -563,6 +563,8 @@ public actor FrameProcessingQueue {
     /// Fan-out subscription token; removed on stop (teardown).
     private var pressureHandlerToken: UUID?
     private var activeRewriteVideoIDs: Set<Int64> = []
+    /// Aggregated redaction counters, flushed to daily_metrics at most once a minute.
+    private var redactionMetrics = RedactionMetricAccumulator()
     /// Consecutive WAL-source deferrals per frame. Bounds the `.deferredSourceNotReady`
     /// re-enqueue path so a frame whose source never becomes readable (e.g. its WAL
     /// segment was quarantined or lost in an unclean shutdown) fails terminally instead
@@ -1440,10 +1442,11 @@ public actor FrameProcessingQueue {
             ocrStage = stage
         }
 
-        let phraseRedactionResult = applyPhraseLevelRedaction(
+        let phraseRedactionResult = try applyPhraseLevelRedaction(
             to: ocrStage.extractedText,
             actualFrameID: frameID
         )
+        await flushRedactionMetricsIfDue()
         let indexedText = phraseRedactionResult.sanitizedText
         let hasRedactedNodes = !phraseRedactionResult.redactedCombinedNodeOrders.isEmpty
 
@@ -2516,6 +2519,13 @@ public actor FrameProcessingQueue {
         let sanitizedText: ExtractedText
         let redactedCombinedNodeOrders: Set<Int>
         let encryptedRedactedTexts: [Int: String]
+        /// Phrase-matched nodes masked in the index without a master key. Their originals are
+        /// not kept and (having no `encryptedText`) they are not queued for pixel rewrite.
+        var maskedWithoutKeyNodeCount = 0
+        /// Secret-scrubber spans replaced in this frame's indexed text, per label.
+        var scrubberLabelCounts: [String: Int] = [:]
+        /// Whether the scrubbed originals were kept (AES-GCM) and the nodes queued for rewrite.
+        var scrubberOriginalsRecoverable = false
     }
 
     private struct NormalizedPhraseRedactionPhrase {
@@ -2529,37 +2539,243 @@ public actor FrameProcessingQueue {
         let combinedNodeOrder: Int
     }
 
+    /// Phrase-level redaction followed by the (opt-in) secret scrubber.
+    ///
+    /// Throws only when a master key exists in the Keychain but cannot be read right now, so
+    /// the frame is retried rather than indexed unprotected (see `MissingMasterKeyDisposition`).
     private func applyPhraseLevelRedaction(
         to extracted: ExtractedText,
         actualFrameID: Int64? = nil
-    ) -> PhraseLevelRedactionResult {
+    ) throws -> PhraseLevelRedactionResult {
         let defaults = UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName) ?? .standard
+        let effectiveFrameID = actualFrameID ?? extracted.frameID.value
         let preliminaryResult = Self.applyPhraseLevelRedaction(
             to: extracted,
             phrases: loadPhraseLevelRedactionPhrases(defaults: defaults)
         )
 
-        guard !preliminaryResult.redactedCombinedNodeOrders.isEmpty else {
-            return preliminaryResult
+        var result = preliminaryResult
+        if !preliminaryResult.redactedCombinedNodeOrders.isEmpty {
+            let secret = ReversibleOCRScrambler.currentAppWideSecret()
+            if secret == nil {
+                try throwIfMasterKeyTemporarilyUnreadable(frameID: effectiveFrameID, purpose: "phrase redaction")
+            }
+            result = Self.finalizedPhraseLevelRedactionResult(
+                extracted: extracted,
+                preliminaryResult: preliminaryResult,
+                secret: secret,
+                actualFrameID: effectiveFrameID
+            )
+            if secret == nil {
+                Log.warning(
+                    "[PhraseRedaction] No master key exists: masked \(result.maskedWithoutKeyNodeCount) phrase-matched node(s) in the index for frame \(effectiveFrameID); originals are not kept",
+                    category: .processing
+                )
+                redactionMetrics.recordPhraseMaskedWithoutKey(nodes: result.maskedWithoutKeyNodeCount)
+            }
         }
 
+        guard Self.isSecretScrubberEnabled(defaults: defaults) else {
+            return result
+        }
+
+        let scrubResult = Self.secretScrubResult(for: result.sanitizedText)
+        guard !scrubResult.isEmpty else { return result }
+
         let secret = ReversibleOCRScrambler.currentAppWideSecret()
-        let effectiveFrameID = actualFrameID ?? extracted.frameID.value
-        let finalResult = Self.finalizedPhraseLevelRedactionResult(
-            extracted: extracted,
-            preliminaryResult: preliminaryResult,
+        if secret == nil {
+            try throwIfMasterKeyTemporarilyUnreadable(frameID: effectiveFrameID, purpose: "secret scrubber")
+        }
+        result = Self.applySecretScrubbing(
+            to: result,
+            scrubResult: scrubResult,
             secret: secret,
             actualFrameID: effectiveFrameID
         )
-        if secret != nil {
-            return finalResult
-        }
+        redactionMetrics.recordScrubberSpans(
+            result.scrubberLabelCounts,
+            recoverable: result.scrubberOriginalsRecoverable
+        )
+        return result
+    }
 
+    private func throwIfMasterKeyTemporarilyUnreadable(frameID: Int64, purpose: String) throws {
+        let disposition = MissingMasterKeyDisposition.resolve(
+            keychainHasMasterKey: MasterKeyManager.hasMasterKey()
+        )
+        guard disposition == .retryFrameLater else { return }
         Log.warning(
-            "[PhraseRedaction] Skipping phrase-level redaction for frame \(effectiveFrameID) because no master key exists",
+            "[Redaction] Master key exists but could not be read; retrying frame \(frameID) instead of indexing it unprotected (\(purpose))",
             category: .processing
         )
-        return finalResult
+        throw ProcessingError.ocrFailed(
+            underlying: "Master key is in the Keychain but unreadable right now; deferring \(purpose) for frame \(frameID)"
+        )
+    }
+
+    /// Emits aggregated redaction counters (at most one flush per minute). Best effort.
+    private func flushRedactionMetricsIfDue() async {
+        guard let drained = redactionMetrics.drainIfDue(now: Date()) else { return }
+        if drained.phraseNodesMaskedWithoutKey > 0 {
+            await recordRedactionMetric(
+                .phraseRedactionMaskedWithoutKey,
+                metadata: "{\"nodes\":\(drained.phraseNodesMaskedWithoutKey),\"frames\":\(drained.phraseFramesMaskedWithoutKey)}"
+            )
+        }
+        for (key, spans) in drained.scrubberSpans {
+            let frames = drained.scrubberFrames[key] ?? 0
+            await recordRedactionMetric(
+                .secretScrubberHit,
+                metadata: "{\"label\":\"\(key.label)\",\"count\":\(spans),\"frames\":\(frames),\"recoverable\":\(key.recoverable)}"
+            )
+        }
+    }
+
+    private func recordRedactionMetric(_ metricType: DailyMetricsQueries.MetricType, metadata: String) async {
+        do {
+            try await databaseManager.recordMetricEvent(metricType: metricType, metadata: metadata)
+        } catch {
+            Log.warning(
+                "[Redaction] Failed to record \(metricType.rawValue) metric: \(error.localizedDescription)",
+                category: .processing
+            )
+        }
+    }
+
+    // MARK: - Secret Scrubber
+
+    static func isSecretScrubberEnabled(defaults: UserDefaults) -> Bool {
+        // Opt-in: absent key means off.
+        defaults.bool(forKey: ReversibleOCRScrambler.secretScrubberEnabledDefaultsKey)
+    }
+
+    /// Runs the scrubber over main then chrome regions. Result indices are "combined node
+    /// orders" (main 0..<n, chrome n..<n+m), the same numbering `encryptedText` uses.
+    private static func secretScrubResult(for extracted: ExtractedText) -> SecretScrubber.Result {
+        var combined = SecretScrubber.scrub(extracted.regions.map(\.text))
+        let chrome = SecretScrubber.scrub(extracted.chromeRegions.map(\.text))
+        let chromeBase = extracted.regions.count
+        for (index, text) in chrome.replacements {
+            combined.replacements[chromeBase + index] = text
+        }
+        for (label, count) in chrome.labelCounts {
+            combined.labelCounts[label, default: 0] += count
+        }
+        return combined
+    }
+
+    /// Design decision (span-level redaction vs per-node keying): encryption is keyed per
+    /// (frameID, nodeOrder) and a node is the unit that is encrypted, revealed in the
+    /// timeline (text AND pixel patch) and scrambled in the video. So a node that contains a
+    /// secret span is treated exactly like a phrase-matched node: its whole original text is
+    /// AES-GCM encrypted into `encryptedText` and it is queued for the existing pixel rewrite,
+    /// while the INDEXED text keeps the rest of the node with the span swapped for
+    /// `[REDACTED:<label>]`. No new storage or reveal mechanism is needed. Encrypting without
+    /// scrambling pixels is not an option: reveal descrambles the patch for every node with
+    /// `encryptedText`, which would corrupt an unscrambled one.
+    ///
+    /// Without a master key the placeholders are still applied to the index (fail closed) but
+    /// originals are not kept and no node is flagged redacted.
+    private static func applySecretScrubbing(
+        to base: PhraseLevelRedactionResult,
+        scrubResult: SecretScrubber.Result,
+        secret: String?,
+        actualFrameID: Int64
+    ) -> PhraseLevelRedactionResult {
+        let source = base.sanitizedText
+        let mainCount = source.regions.count
+
+        func rebuilt(_ regions: [TextRegion], offset: Int) -> [TextRegion] {
+            regions.enumerated().map { index, region in
+                guard let replacement = scrubResult.replacements[offset + index] else { return region }
+                return TextRegion(
+                    id: region.databaseID,
+                    frameID: region.frameID,
+                    text: replacement,
+                    bounds: region.bounds,
+                    confidence: region.confidence,
+                    createdAt: region.createdAt
+                )
+            }
+        }
+
+        let newMain = rebuilt(source.regions, offset: 0)
+        let newChrome = rebuilt(source.chromeRegions, offset: mainCount)
+        let sanitized = ExtractedText(
+            frameID: source.frameID,
+            timestamp: source.timestamp,
+            regions: newMain,
+            chromeRegions: newChrome,
+            fullText: newMain.map(\.text).joined(separator: " "),
+            chromeText: newChrome.map(\.text).joined(separator: " "),
+            metadata: source.metadata
+        )
+
+        var redactedOrders = base.redactedCombinedNodeOrders
+        var encryptedTexts = base.encryptedRedactedTexts
+        var allRecoverable = secret != nil
+        if let secret {
+            for order in scrubResult.replacements.keys.sorted() {
+                let originalText = order < mainCount
+                    ? source.regions[order].text
+                    : source.chromeRegions[order - mainCount].text
+                if let encrypted = ReversibleOCRScrambler.encryptOCRText(
+                    originalText,
+                    frameID: actualFrameID,
+                    nodeOrder: order,
+                    secret: secret
+                ) {
+                    redactedOrders.insert(order)
+                    encryptedTexts[order] = encrypted
+                } else {
+                    allRecoverable = false
+                }
+            }
+        }
+
+        return PhraseLevelRedactionResult(
+            sanitizedText: sanitized,
+            redactedCombinedNodeOrders: redactedOrders,
+            encryptedRedactedTexts: encryptedTexts,
+            maskedWithoutKeyNodeCount: base.maskedWithoutKeyNodeCount,
+            scrubberLabelCounts: scrubResult.labelCounts,
+            scrubberOriginalsRecoverable: allRecoverable
+        )
+    }
+
+    static func applySecretScrubbingForTesting(
+        to extracted: ExtractedText,
+        secret: String?,
+        actualFrameID: Int64? = nil
+    ) -> (
+        sanitizedText: ExtractedText,
+        redactedCombinedNodeOrders: Set<Int>,
+        encryptedRedactedTexts: [Int: String],
+        labelCounts: [String: Int],
+        originalsRecoverable: Bool
+    ) {
+        let base = PhraseLevelRedactionResult(
+            sanitizedText: extracted,
+            redactedCombinedNodeOrders: [],
+            encryptedRedactedTexts: [:]
+        )
+        let scrubResult = secretScrubResult(for: extracted)
+        guard !scrubResult.isEmpty else {
+            return (extracted, [], [:], [:], false)
+        }
+        let result = applySecretScrubbing(
+            to: base,
+            scrubResult: scrubResult,
+            secret: secret,
+            actualFrameID: actualFrameID ?? extracted.frameID.value
+        )
+        return (
+            result.sanitizedText,
+            result.redactedCombinedNodeOrders,
+            result.encryptedRedactedTexts,
+            result.scrubberLabelCounts,
+            result.scrubberOriginalsRecoverable
+        )
     }
 
     static func applyPhraseLevelRedactionForTesting(
@@ -2711,10 +2927,16 @@ public actor FrameProcessingQueue {
             return preliminaryResult
         }
         guard let secret else {
+            // Fail closed: with no key the originals cannot be kept recoverable, but the
+            // matched text must still not reach the index. Keep the length-preserving mask
+            // from the preliminary pass; leave redactedCombinedNodeOrders empty so no node is
+            // flagged redacted (no encryptedText) and no pixel rewrite is queued that would
+            // have to wait for a key. Reprocessing the frame once a key exists restores it.
             return PhraseLevelRedactionResult(
-                sanitizedText: extracted,
+                sanitizedText: preliminaryResult.sanitizedText,
                 redactedCombinedNodeOrders: [],
-                encryptedRedactedTexts: [:]
+                encryptedRedactedTexts: [:],
+                maskedWithoutKeyNodeCount: preliminaryResult.redactedCombinedNodeOrders.count
             )
         }
         let encryptedTexts = encryptedRedactedTexts(

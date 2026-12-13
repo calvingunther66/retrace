@@ -578,8 +578,10 @@ public final class OpenRouterClient: Sendable {
             var metaParts: [String] = []
             if let time = frame.relativeTimeDescription { metaParts.append("Time: \(time)") }
             if let app = frame.appName { metaParts.append("App: \(app)") }
-            if let title = frame.windowTitle { metaParts.append("Window: \"\(title)\"") }
-            if let url = frame.browserURL { metaParts.append("URL: \(url)") }
+            // Defense in depth: callers already scrub, but this is the egress point, so make
+            // sure no query string, fragment or credential leaves in the text metadata.
+            if let title = frame.windowTitle { metaParts.append("Window: \"\(CloudIndexingPolicy.scrubURLs(in: title))\"") }
+            if let url = frame.browserURL { metaParts.append("URL: \(CloudIndexingPolicy.scrubURLField(url))") }
             let metaString = metaParts.isEmpty ? "" : " (\(metaParts.joined(separator: ", ")))"
             frameContextLines.append("- Image \(index + 1)\(metaString)")
         }

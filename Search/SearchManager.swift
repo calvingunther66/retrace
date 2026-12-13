@@ -21,6 +21,14 @@ public actor SearchManager: SearchProtocol {
     private var config: SearchConfig
     private var isInitialized = false
 
+    /// When true, frames that only the dense-vector index matched (no OCR or semantic-FTS hit) may
+    /// fill unused result slots, after being post-filtered against the active `SearchFilters`.
+    /// Off by default: vector hits otherwise only corroborate (upgrade) frames FTS already found.
+    private let vectorOnlyEntryEnabled: Bool
+
+    /// Minimum cosine similarity for a vector candidate to count at all.
+    private static let minimumVectorSimilarity: Float = 0.20
+
     // Statistics
     private var totalSearches = 0
     private var searchTimes: [Double] = []
@@ -31,8 +39,10 @@ public actor SearchManager: SearchProtocol {
         database: any DatabaseProtocol,
         ftsEngine: any FTSProtocol,
         vectorEngine: AcceleratedVectorEngine? = nil,
-        entityMesh: EntityMeshManager? = nil
+        entityMesh: EntityMeshManager? = nil,
+        vectorOnlyEntryEnabled: Bool = false
     ) {
+        self.vectorOnlyEntryEnabled = vectorOnlyEntryEnabled
         self.database = database
         self.ftsEngine = ftsEngine
         self.vectorEngine = vectorEngine
@@ -171,14 +181,27 @@ public actor SearchManager: SearchProtocol {
             }
         }
 
-        // Dense Vector Similarity Search
-        var vectorMatches: [FrameID] = []
-        if let vectorEngine {
-            let qVec = await vectorEngine.embedTextOnDevice(query.text)
-            let nearest = (try? await vectorEngine.searchNearest(queryVector: qVec, limit: query.limit)) ?? []
-            vectorMatches = nearest.filter { $0.similarity >= 0.20 }.map(\.frameID)
+        // Dense Vector Similarity Search. Embed what the user is actually looking for (parsed terms
+        // and phrases), not the raw string: operators like `app:Chrome`, `after:2024-01-01` or
+        // `-excluded` would otherwise be embedded as if they were content.
+        var vectorCandidates: [(frameID: FrameID, similarity: Float)] = []
+        if let vectorEngine, let vectorQueryText = Self.vectorQueryText(for: parsed) {
+            let qVec = await vectorEngine.embedTextOnDevice(vectorQueryText)
+            if qVec.contains(where: { $0 != 0 }) {
+                // Vector-only entry is filtered after retrieval, and the global top-K rarely
+                // intersects a narrow filter, so over-fetch when that path is on.
+                let useVectorOnly = vectorOnlyEntryEnabled && query.offset == 0
+                let fetchLimit = useVectorOnly ? max(query.limit * 5, 100) : query.limit
+                do {
+                    let nearest = try await vectorEngine.searchNearest(queryVector: qVec, limit: fetchLimit)
+                    vectorCandidates = nearest.filter { $0.similarity >= Self.minimumVectorSimilarity }
+                } catch {
+                    // Additive signal; never let it break OCR search.
+                    Log.warning("[SearchManager] Vector search failed, continuing without it: \(error.localizedDescription)", category: .search)
+                }
+            }
         }
-        let vectorFrameIDs = Set(vectorMatches)
+        let vectorFrameIDs = Set(vectorCandidates.map(\.frameID))
 
         // Merge results:
         // 1. Corroborated frames that match BOTH OCR and (Semantic FTS or Dense Vector) rank highest (.both).
@@ -207,6 +230,19 @@ public actor SearchManager: SearchProtocol {
             guard mergedMatches.count < query.limit else { break }
             mergedMatches.append((match, .ocr))
             seenFrameIDs.insert(match.frameID)
+        }
+
+        // Pass 4 (flagged): vector-only matches fill slots left over after FTS, post-filtered
+        // against the active filters. First page only, for the same pagination reason as the
+        // semantic-FTS merge above.
+        var vectorOnlyResults: [SearchResult] = []
+        if vectorOnlyEntryEnabled, query.offset == 0, mergedMatches.count < query.limit {
+            vectorOnlyResults = await resolveVectorOnlyResults(
+                candidates: vectorCandidates,
+                excluding: seenFrameIDs,
+                filters: filters,
+                slots: query.limit - mergedMatches.count
+            )
         }
 
         // Convert FTS matches to SearchResults
@@ -240,6 +276,8 @@ public actor SearchManager: SearchProtocol {
             }
         }
 
+        results.append(contentsOf: vectorOnlyResults)
+
         // Rank results
         let rankedResults = resultRanker.rank(results, forQuery: query.text)
 
@@ -259,6 +297,53 @@ public actor SearchManager: SearchProtocol {
             results: filteredResults,
             searchTimeMs: searchTimeMs
         )
+    }
+
+    /// Text to embed for the dense-vector query: the parsed terms and phrases only. Nil when the
+    /// query has no content words (e.g. a bare `app:Chrome`), in which case vector search is skipped.
+    static func vectorQueryText(for parsed: ParsedQuery) -> String? {
+        let parts = (parsed.searchTerms + parsed.phrases)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Resolves vector-only candidates (best similarity first) into results, admitting a frame only
+    /// if it passes `VectorCandidateFilter`. Bounded: at most `slots` results and one frame lookup
+    /// per candidate examined.
+    private func resolveVectorOnlyResults(
+        candidates: [(frameID: FrameID, similarity: Float)],
+        excluding seen: Set<FrameID>,
+        filters: SearchFilters,
+        slots: Int
+    ) async -> [SearchResult] {
+        // Fail closed before touching the database when the filters cannot be honored.
+        guard slots > 0, VectorCandidateFilter.canEvaluate(filters) else { return [] }
+
+        var out: [SearchResult] = []
+        for candidate in candidates where !seen.contains(candidate.frameID) {
+            guard out.count < slots else { break }
+            guard let frame = try? await database.getFrame(id: candidate.frameID),
+                  frame.isEncodedToVideo,
+                  VectorCandidateFilter.admits(frame, filters: filters) else { continue }
+
+            let ocr = try? await database.getOCRTextForFrame(frameID: candidate.frameID.value)
+            let text = (ocr?.mainText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = text.isEmpty ? (frame.metadata.windowName ?? "") : String(text.prefix(160))
+            out.append(SearchResult(
+                id: frame.id,
+                timestamp: frame.timestamp,
+                snippet: snippet,
+                matchedText: snippet.components(separatedBy: " ").prefix(5).joined(separator: " "),
+                relevanceScore: Double(candidate.similarity),
+                metadata: frame.metadata,
+                segmentID: frame.segmentID,
+                videoID: frame.videoID,
+                frameIndex: frame.frameIndexInSegment,
+                matchSource: .semantic
+            ))
+        }
+        return out
     }
 
     public func search(text: String, limit: Int) async throws -> SearchResults {
