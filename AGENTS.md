@@ -333,6 +333,7 @@ retrace/
 │       ├── FeedbackRecentMetricSupportTests.swift # Feedback-export metric sanitization coverage
 │       ├── InputEventWriterTests.swift # Writer against a real in-memory DB: linking, forced-frame report races, retry, metrics
 │       ├── InPageURLCaptureRoutingTests.swift
+│       ├── LogFileTests.swift       # Log file: ordering, tail reads, rotation, non-blocking appends
 │       ├── LoggingSystemTests.swift # Structured error context, error frequency, and crash logging coverage
 │       ├── MasterKeyManagerTests.swift
 │       ├── ServiceContainerRewindCutoffTests.swift # Rewind cutoff defaults and latest-frame probe coverage

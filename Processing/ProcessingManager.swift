@@ -111,6 +111,12 @@ public actor ProcessingManager: ProcessingProtocol {
         from frame: CapturedFrame,
         instrumentation: ProcessingExtractRequestInstrumentation
     ) async throws -> OCRExtractionOutput {
+        // Vision rejects images of 2 pixels or less on a side. There is no text in one, so report
+        // none instead of failing: a failure was retried and requeued like a passing error.
+        guard frame.width > 2, frame.height > 2 else {
+            return OCRExtractionOutput(regions: [], mode: .fullFrame)
+        }
+
         // Ensure full-frame cache is initialized for region-based OCR
         if fullFrameCache == nil {
             fullFrameCache = FullFrameOCRCache()

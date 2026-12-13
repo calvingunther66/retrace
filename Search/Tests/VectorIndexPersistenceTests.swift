@@ -59,6 +59,122 @@ final class VectorIndexPersistenceTests: XCTestCase {
         ))
     }
 
+    // MARK: - Journal
+
+    private var vectorFile: URL { tempDir.appendingPathComponent("vectors.bin") }
+    private var journalFile: URL { tempDir.appendingPathComponent("vectors.journal") }
+
+    private func flush(_ engine: AcceleratedVectorEngine) async {
+        await engine.flushPendingPersist()
+        await engine.waitForMetadataCommits()
+    }
+
+    private func add(_ axis: Int, id: Int64, to engine: AcceleratedVectorEngine) async throws {
+        try await engine.addVector(frameID: FrameID(value: id), vector: axisVector(axis))
+    }
+
+    /// The point of the journal: a flush of one new vector must not rewrite the whole index.
+    func testLaterFlushesAppendToTheJournalInsteadOfRewritingTheIndex() async throws {
+        let engine = makeEngine()
+        for axis in 0..<8 { try await add(axis, id: Int64(400 + axis), to: engine) }
+        await flush(engine)
+        let indexAfterFirstFlush = try Data(contentsOf: vectorFile)
+
+        for axis in 8..<12 {
+            try await add(axis, id: Int64(400 + axis), to: engine)
+            await flush(engine)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: vectorFile), indexAfterFirstFlush)
+        let rewrites = await engine.fullRewriteCount
+        XCTAssertEqual(rewrites, 1)
+        let journalBytes = try Data(contentsOf: journalFile).count
+        XCTAssertEqual(journalBytes, VectorIndexJournal.headerSize + 4 * (16 + Self.dims * 4))
+    }
+
+    func testJournaledAddsReplacementsAndRemovalsSurviveRestart() async throws {
+        let engine = makeEngine()
+        var ids: [Int64] = []
+        for _ in 0..<3 { ids.append(try await insertRealFrame(into: database)) }
+        try await add(0, id: ids[0], to: engine)
+        try await add(1, id: ids[1], to: engine)
+        await flush(engine)
+
+        try await add(2, id: ids[2], to: engine)
+        try await add(5, id: ids[0], to: engine)
+        try await engine.removeVector(frameID: FrameID(value: ids[1]))
+        await flush(engine)
+
+        let reopened = makeEngine()
+        try await reopened.initialize()
+        let count = await reopened.vectorCount
+        XCTAssertEqual(count, 2)
+        let replaced = try await reopened.searchNearest(queryVector: axisVector(5), limit: 1)
+        XCTAssertEqual(replaced.first?.frameID, FrameID(value: ids[0]))
+        XCTAssertEqual(try XCTUnwrap(replaced.first).similarity, 1.0, accuracy: 0.0001)
+        let appended = try await reopened.searchNearest(queryVector: axisVector(2), limit: 1)
+        XCTAssertEqual(appended.first?.frameID, FrameID(value: ids[2]))
+    }
+
+    func testRecordCutOffByACrashIsIgnoredAndLaterAppendsStayAligned() async throws {
+        let engine = makeEngine()
+        try await add(0, id: 500, to: engine)
+        await flush(engine)
+        try await add(1, id: 501, to: engine)
+        await flush(engine)
+        try await add(2, id: 502, to: engine)
+        await flush(engine)
+        let journal = try Data(contentsOf: journalFile)
+        try journal.dropLast(7).write(to: journalFile)
+
+        let reopened = makeEngine()
+        try await reopened.initialize()
+        var count = await reopened.vectorCount
+        XCTAssertEqual(count, 2)
+        let missing = await reopened.missingVectorFrameIDs
+        XCTAssertEqual(missing, [502], "The lost vector must be queued for re-embedding")
+
+        try await add(3, id: 503, to: reopened)
+        await flush(reopened)
+        let third = makeEngine()
+        try await third.initialize()
+        count = await third.vectorCount
+        XCTAssertEqual(count, 3)
+        let nearest = try await third.searchNearest(queryVector: axisVector(3), limit: 1)
+        XCTAssertEqual(nearest.first?.frameID, FrameID(value: 503))
+    }
+
+    func testJournalIsFoldedIntoTheIndexOnceItReachesTheThreshold() async throws {
+        let engine = AcceleratedVectorEngine(
+            database: database, dimensions: Self.dims, modelName: "test-model",
+            storageDirectory: tempDir, minimumCompactionRecords: 3
+        )
+        try await add(0, id: 600, to: engine)
+        await flush(engine)
+        for axis in 1..<3 {
+            try await add(axis, id: Int64(600 + axis), to: engine)
+            await flush(engine)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalFile.path))
+
+        try await add(3, id: 603, to: engine)
+        await flush(engine)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journalFile.path))
+        let decoded = try VectorIndexFile.decode(try Data(contentsOf: vectorFile), expectedDimensions: Self.dims)
+        XCTAssertEqual(decoded.frameIDs, [600, 601, 602, 603])
+    }
+
+    func testStreamedIndexFileIsByteIdenticalToTheEncodedForm() throws {
+        let ids: [Int64] = [7, 9, 11]
+        let vectors = (0..<(3 * Self.dims)).map { Float($0) / 100 }
+        try VectorIndexFile.write(frameIDs: ids, vectors: vectors, dimensions: Self.dims, to: vectorFile)
+        XCTAssertEqual(
+            try Data(contentsOf: vectorFile),
+            VectorIndexFile.encode(frameIDs: ids, vectors: vectors, dimensions: Self.dims)
+        )
+    }
+
     // MARK: - Persistence
 
     func testVectorsSurviveRestart() async throws {

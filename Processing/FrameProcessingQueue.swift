@@ -548,11 +548,8 @@ public actor FrameProcessingQueue {
     /// Uptime timestamp (ns) of the last failed-frame backlog top-up. See
     /// `topUpFailedFrameBacklogIfEligible`.
     private var lastFailedBacklogTopUpUptimeNanos: UInt64?
-    /// Minimum spacing between failed-frame backlog top-ups. Only needs to prevent
-    /// redundant back-to-back batches when multiple workers hit the idle branch at once
-    /// (each top-up only fires once `dequeue()` has already proven the queue is idle), so
-    /// this is short rather than a real rate limit.
-    private static let failedBacklogTopUpCooldownSeconds: TimeInterval = 5
+    /// Which failed frames may still be retried, and how often to look for more.
+    private var failedBacklogRetryPolicy: FailedBacklogRetryPolicy
     /// Frames requeued per top-up. Deliberately small and well under
     /// `config.maxQueueSize`: see `topUpFailedFrameBacklogIfEligible`.
     private static let failedBacklogTopUpBatchSize = 25
@@ -665,6 +662,11 @@ public actor FrameProcessingQueue {
         self.search = search
         self.config = config
         self.lastConfiguredWorkerCount = config.workerCount
+        self.failedBacklogRetryPolicy = FailedBacklogRetryPolicy(
+            maxAttemptsPerFrame: config.failedBacklogMaxAttempts,
+            activeCooldown: config.failedBacklogCooldownSeconds,
+            exhaustedCooldown: config.failedBacklogExhaustedCooldownSeconds
+        )
     }
 
     // MARK: - Power Configuration
@@ -3983,7 +3985,7 @@ public actor FrameProcessingQueue {
         let now = DispatchTime.now().uptimeNanoseconds
         if let lastAttempt = lastFailedBacklogTopUpUptimeNanos {
             let sinceLastAttempt = TimeInterval(now - lastAttempt) / 1_000_000_000
-            guard sinceLastAttempt >= Self.failedBacklogTopUpCooldownSeconds else { return }
+            guard sinceLastAttempt >= failedBacklogRetryPolicy.cooldown else { return }
         }
         lastFailedBacklogTopUpUptimeNanos = now
 
@@ -3998,6 +4000,7 @@ public actor FrameProcessingQueue {
                 // rotation keeps covering the whole `.failed` population instead of
                 // going permanently idle once the cursor passes the last failed ID.
                 failedBacklogTopUpCursorFrameID = 0
+                failedBacklogRetryPolicy.completeRotation()
                 frameIDs = try await databaseManager.getFailedFrameIDs(
                     limit: Self.failedBacklogTopUpBatchSize,
                     afterFrameID: 0
@@ -4016,7 +4019,7 @@ public actor FrameProcessingQueue {
         failedBacklogTopUpCursorFrameID = frameIDs.last ?? failedBacklogTopUpCursorFrameID
 
         var requeued = 0
-        for frameID in frameIDs {
+        for frameID in failedBacklogRetryPolicy.claim(from: frameIDs) {
             do {
                 try await updateFrameProcessingStatus(frameID, status: .pending)
                 try await databaseManager.enqueueFrameForProcessing(
@@ -4064,6 +4067,7 @@ public actor FrameProcessingQueue {
         guard !VisionOCR.isPermanentlyDegraded else {
             if !isPausedForOCRDegraded {
                 isPausedForOCRDegraded = true
+                failedBacklogRetryPolicy.reset()
                 let counts = await refreshLiveQueueCounts()
                 Log.warning(
                     "[Queue-Backpressure] paused (OCR circuit breaker open) ocrQueueDepth=\(counts.ocrDepth) ocrPending=\(counts.ocrPending) ocrProcessing=\(counts.ocrProcessing)",
@@ -4337,14 +4341,24 @@ public struct ProcessingQueueConfig: Sendable {
     public let maxQueueSize: Int
     public let retryableRewriteRetryDelayNs: UInt64
     public let maxDeferredAttempts: Int
+    /// Automatic retries each `.failed` frame gets per app session (see `FailedBacklogRetryPolicy`).
+    public let failedBacklogMaxAttempts: Int
+    public let failedBacklogCooldownSeconds: TimeInterval
+    public let failedBacklogExhaustedCooldownSeconds: TimeInterval
 
     public init(
         workerCount: Int = 1,
         maxRetryAttempts: Int = 3,
         maxQueueSize: Int = 1000,
         retryableRewriteRetryDelayNs: UInt64 = 5_000_000_000,
-        maxDeferredAttempts: Int = 60
+        maxDeferredAttempts: Int = 60,
+        failedBacklogMaxAttempts: Int = 2,
+        failedBacklogCooldownSeconds: TimeInterval = 5,
+        failedBacklogExhaustedCooldownSeconds: TimeInterval = 600
     ) {
+        self.failedBacklogMaxAttempts = failedBacklogMaxAttempts
+        self.failedBacklogCooldownSeconds = failedBacklogCooldownSeconds
+        self.failedBacklogExhaustedCooldownSeconds = failedBacklogExhaustedCooldownSeconds
         self.workerCount = workerCount
         self.maxRetryAttempts = maxRetryAttempts
         self.maxQueueSize = maxQueueSize

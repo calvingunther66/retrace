@@ -35,7 +35,8 @@ Database/
 │   ├── V18_DailyMetricsRecencyIndex.swift
 │   ├── V19_FrameEncodedAt.swift
 │   ├── V23_SemanticRequestTelemetry.swift  # nullable per-request telemetry columns on semantic_index_requests (V20-V22 not listed above)
-│   └── V24_InputEvents.swift      # input_event + input_event_ax tables, frame.displayId (idempotent; MigrationSafetyTests re-runs the latest migration)
+│   ├── V24_InputEvents.swift      # input_event + input_event_ax tables, frame.displayId (idempotent; MigrationSafetyTests re-runs the latest migration)
+│   └── V25_SemanticQueueIndex.swift # idx_frame_semantic_queue for tier-by-tier selection in SemanticIndexQueries.selectPending
 ├── Queries/
 │   ├── FrameQueries.swift     # Frame CRUD operations
 │   ├── SegmentQueries.swift   # Segment CRUD operations
@@ -51,6 +52,7 @@ Database/
     ├── OCRPipelineTests.swift
     ├── QueryBuilderTests.swift
     ├── SemanticIndexRetryStatusTests.swift  # status-5 restore after failed attempts + V23 telemetry round-trip on a real SQLite
+    ├── SemanticPendingSelectionTests.swift  # selectPending equals the sorted query it replaced; every tier seeks the index
     ├── InputEventTests.swift                # V24 schema/idempotence, round trip, secure-field refusal, strict-pre/down/post linking, FK SET NULL, retention
     └── TestLogger.swift
 ```

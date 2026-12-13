@@ -12,6 +12,7 @@ Processing/
 ├── ExtractRequestInstrumentation.swift # Request wrapper that drives extract-stage residual accounting
 ├── ProcessingManager.swift        # Main ProcessingProtocol implementation
 ├── FrameProcessingQueue.swift     # OCR pipeline orchestration + queue telemetry
+├── FailedBacklogRetryPolicy.swift # Per-session retry cap and backoff for requeuing `.failed` frames
 ├── SemanticIndexer.swift          # Cloud-vision deep indexing actor (OpenRouter); budget, lanes, dispatch, telemetry
 ├── SemanticBatchController.swift  # Pure batch-size controller + outcome policy + UTC-midnight helper (see file header for the safety model)
 ├── URLExtractor.swift             # URL extraction from OCR text
@@ -44,6 +45,8 @@ Processing/
     ├── VisionOCRWarmUpTests.swift             # Warm-up gate single-flight/reset semantics + breaker trip
     ├── RewriteRetryPolicyTests.swift          # Bounded automatic rewrite retry coverage
     ├── SemanticBatchControllerTests.swift     # Batch controller invariants on the real 600-request failure history
+    ├── FailedBacklogRetryTests.swift          # Retry cap/backoff policy, and the real queue giving up on an unreadable frame
+    ├── TinyFrameOCRTests.swift                # 2x2 frames yield no text instead of failing
     ├── TestLogger.swift                       # Shared processing test logging helpers
     └── _future/
         ├── AccessibilityTests.swift

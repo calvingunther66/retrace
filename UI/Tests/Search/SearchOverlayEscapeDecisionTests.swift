@@ -72,7 +72,7 @@ final class SearchOverlayEscapeDecisionTests: XCTestCase {
 
     func testFocusableTextFieldCommandASelectsAllUsingCharacterEquivalent() throws {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -85,6 +85,7 @@ final class SearchOverlayEscapeDecisionTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         textField.selectText(nil)
 
         guard let editor = window.fieldEditor(true, for: textField) as? NSTextView else {

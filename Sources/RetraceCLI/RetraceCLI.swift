@@ -12,7 +12,7 @@ import CoreGraphics
 // SAFETY: this tool runs the real SearchManager / vector engine / reasoner, which run schema
 // migrations and can write the vector file + DB rows. It therefore REFUSES to open the live
 // store (~/Library/Application Support/Retrace) unless --allow-live is given. Point --db at a
-// snapshot copy:  sqlite3 <live.db> ".backup '<dir>/retrace.db'" && cp vectors.bin <dir>/
+// snapshot copy:  sqlite3 <live.db> ".backup '<dir>/retrace.db'" && cp vectors.bin vectors.journal <dir>/
 //
 // Nothing is sent off-machine except by `ask --send`, which needs OPENROUTER_API_KEY in the env.
 

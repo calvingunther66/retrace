@@ -112,6 +112,57 @@ enum VectorIndexFile {
         return data
     }
 
+    /// Writes the same bytes as `encode` without building them in one buffer first: the vector
+    /// block is handed to the file system straight from the in-memory array. At hundreds of MB,
+    /// an intermediate `Data` copy doubled the engine's footprint on every rewrite.
+    static func write(frameIDs: [Int64], vectors: [Float], dimensions: Int, to url: URL) throws {
+        precondition(vectors.count == frameIDs.count * dimensions, "vector buffer / frame ID count mismatch")
+        let fileManager = FileManager.default
+        let temporary = url.appendingPathExtension("tmp")
+        let header = encode(frameIDs: [], vectors: [], dimensions: dimensions)
+        var prefix = header.prefix(headerSize - 8)
+        withUnsafeBytes(of: UInt64(frameIDs.count).littleEndian) { prefix.append(contentsOf: $0) }
+        prefix.reserveCapacity(headerSize + frameIDs.count * 8)
+        for id in frameIDs {
+            withUnsafeBytes(of: id.littleEndian) { prefix.append(contentsOf: $0) }
+        }
+
+        guard fileManager.createFile(atPath: temporary.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temporary.path])
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: temporary)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: prefix)
+            try vectors.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let chunk = 8 * 1024 * 1024
+                var offset = 0
+                while offset < raw.count {
+                    let length = min(chunk, raw.count - offset)
+                    let slice = Data(
+                        bytesNoCopy: UnsafeMutableRawPointer(mutating: base + offset),
+                        count: length,
+                        deallocator: .none
+                    )
+                    try handle.write(contentsOf: slice)
+                    offset += length
+                }
+            }
+            try handle.synchronize()
+        } catch {
+            try? fileManager.removeItem(at: temporary)
+            throw error
+        }
+
+        // rename(2) replaces the destination atomically.
+        guard rename(temporary.path, url.path) == 0 else {
+            let code = errno
+            try? fileManager.removeItem(at: temporary)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+
     static func decode(_ data: Data, expectedDimensions: Int) throws -> Decoded {
         guard data.count >= magic.count, data.prefix(magic.count).elementsEqual(magic) else {
             throw DecodeFailure.notSelfDescribing
@@ -141,16 +192,129 @@ enum VectorIndexFile {
     }
 }
 
+/// Append-only companion of `vectors.bin` (`vectors.journal`).
+///
+/// Rewriting the whole index to persist a handful of vectors cost hundreds of MB of disk writes
+/// per flush. Changes are appended here instead and folded into `vectors.bin` only once enough
+/// have piled up. Replaying is idempotent (last operation per frame wins), so a crash between
+/// writing the new `vectors.bin` and deleting the journal is harmless.
+///
+/// Layout (little endian): magic `RTVJNL01` (8) | dimensions UInt32 | reserved UInt32, then
+/// records of frameID Int64 | operation UInt32 | reserved UInt32 | (upsert only) dimensions x
+/// Float32. A record cut off by a crash is ignored.
+enum VectorIndexJournal {
+    static let magic = Array("RTVJNL01".utf8)
+    static let headerSize = 16
+    private static let recordHeaderSize = 16
+    private static let upsert: UInt32 = 1
+    private static let removal: UInt32 = 2
+
+    struct Operation: Equatable {
+        let frameID: Int64
+        /// `nil` removes the frame.
+        let vector: [Float]?
+    }
+
+    struct Decoded {
+        let operations: [Operation]
+        /// Length of the intact prefix; anything past it is a partial record.
+        let validByteCount: Int
+    }
+
+    static func header(dimensions: Int) -> Data {
+        var data = Data(magic)
+        withUnsafeBytes(of: UInt32(dimensions).littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(0).littleEndian) { data.append(contentsOf: $0) }
+        return data
+    }
+
+    static func append(_ operation: Operation, to data: inout Data) {
+        withUnsafeBytes(of: operation.frameID.littleEndian) { data.append(contentsOf: $0) }
+        let code = operation.vector == nil ? removal : upsert
+        withUnsafeBytes(of: code.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(0).littleEndian) { data.append(contentsOf: $0) }
+        operation.vector?.withUnsafeBufferPointer { data.append(Data(buffer: $0)) }
+    }
+
+    /// Returns nil when the header is unreadable or built for another dimensionality.
+    static func decode(_ data: Data, expectedDimensions: Int) -> Decoded? {
+        guard data.count >= headerSize, data.prefix(magic.count).elementsEqual(magic) else { return nil }
+        return data.withUnsafeBytes { raw -> Decoded? in
+            let dims = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)))
+            guard dims == expectedDimensions else { return nil }
+
+            var operations: [Operation] = []
+            var offset = headerSize
+            while offset + recordHeaderSize <= raw.count {
+                let frameID = Int64(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int64.self))
+                let code = UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
+                if code == removal {
+                    operations.append(Operation(frameID: frameID, vector: nil))
+                    offset += recordHeaderSize
+                    continue
+                }
+                let end = offset + recordHeaderSize + dims * 4
+                guard code == upsert, end <= raw.count else { break }
+                var vector = [Float](repeating: 0, count: dims)
+                vector.withUnsafeMutableBytes { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[(offset + recordHeaderSize)..<end]))
+                }
+                operations.append(Operation(frameID: frameID, vector: vector))
+                offset = end
+            }
+            return Decoded(operations: operations, validByteCount: offset)
+        }
+    }
+
+    /// Applies `operations` in order to the parallel `frameIDs` / `vectors` arrays.
+    static func replay(_ operations: [Operation], frameIDs: inout [Int64], vectors: inout [Float], dimensions: Int) {
+        guard !operations.isEmpty else { return }
+        var rowByID: [Int64: Int] = [:]
+        rowByID.reserveCapacity(frameIDs.count)
+        for (row, id) in frameIDs.enumerated() where rowByID[id] == nil {
+            rowByID[id] = row
+        }
+
+        var removedRows = Set<Int>()
+        for operation in operations {
+            if let vector = operation.vector {
+                if let row = rowByID[operation.frameID] {
+                    vectors.replaceSubrange((row * dimensions)..<((row + 1) * dimensions), with: vector)
+                } else {
+                    rowByID[operation.frameID] = frameIDs.count
+                    frameIDs.append(operation.frameID)
+                    vectors.append(contentsOf: vector)
+                }
+            } else if let row = rowByID.removeValue(forKey: operation.frameID) {
+                removedRows.insert(row)
+            }
+        }
+
+        guard !removedRows.isEmpty else { return }
+        var keptIDs: [Int64] = []
+        var keptVectors: [Float] = []
+        keptIDs.reserveCapacity(frameIDs.count - removedRows.count)
+        keptVectors.reserveCapacity(vectors.count - removedRows.count * dimensions)
+        for (row, id) in frameIDs.enumerated() where !removedRows.contains(row) {
+            keptIDs.append(id)
+            keptVectors.append(contentsOf: vectors[(row * dimensions)..<((row + 1) * dimensions)])
+        }
+        frameIDs = keptIDs
+        vectors = keptVectors
+    }
+}
+
 /// High-performance SIMD/BLAS vector engine for dense semantic search.
 ///
 /// Stores normalized float vectors contiguously in memory and on disk, executing
 /// hardware-accelerated batch dot product (cosine similarity) via Apple Accelerate's BLAS / vDSP.
 /// Evaluates 50,000 vectors in < 2.5 milliseconds on Apple Silicon without memory allocations.
 ///
-/// Persistence contract: `vectors.bin` is self-describing (see `VectorIndexFile`) and is the source
-/// of truth for which frames have a vector. `keyframe_vector_metadata` rows are written only AFTER
-/// the file containing their vector has been persisted, and `initialize()` reconciles the two,
-/// so a crash can lose at most the unflushed tail of vectors, never the whole index.
+/// Persistence contract: `vectors.bin` is self-describing (see `VectorIndexFile`) and, together with
+/// its append-only `vectors.journal` (see `VectorIndexJournal`), is the source of truth for which
+/// frames have a vector. `keyframe_vector_metadata` rows are written only AFTER the vector is on
+/// disk in one of the two, and `initialize()` reconciles them, so a crash can lose at most the
+/// unflushed tail of vectors, never the whole index.
 public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
 
     // MARK: - Properties
@@ -168,10 +332,15 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
     private var isInitialized = false
     private var initializationTask: Task<Void, Error>?
 
-    // Persistence batching: `persistToDisk()` rewrites the *entire* vector buffer, so calling it
-    // on every addVector/removeVector makes indexing O(n^2) as the collection grows. Instead we
-    // coalesce writes: force a flush every `persistBatchSize` changes, and debounce the rest
-    // behind a short delay so a burst of adds collapses into a single rewrite.
+    // Persistence batching: changes are appended to the journal, forced every `persistBatchSize`
+    // changes and otherwise debounced so a burst of adds collapses into one append. The whole
+    // vector file is rewritten only when the journal reaches `compactionThreshold` records.
+    private let journalURL: URL
+    private let minimumCompactionRecords: Int
+    /// Changed frames not yet on disk; the current buffer says whether each was upserted or removed.
+    private var unwrittenFrameIDs: [FrameID] = []
+    private var journalRecordCount = 0
+    private(set) var fullRewriteCount = 0
     private var dirtyChangeCount = 0
     private static let persistBatchSize = 20
     private static let persistDebounceInterval: Duration = .seconds(2)
@@ -204,8 +373,10 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
         database: any DatabaseProtocol,
         dimensions: Int = 512,
         modelName: String = "apple-natural-language-v1",
-        storageDirectory: URL? = nil
+        storageDirectory: URL? = nil,
+        minimumCompactionRecords: Int = 2_000
     ) {
+        self.minimumCompactionRecords = max(1, minimumCompactionRecords)
         self.database = database
         self.dimensions = dimensions
         self.modelName = modelName
@@ -213,6 +384,7 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
 
         let root = storageDirectory ?? URL(fileURLWithPath: AppPaths.expandedStorageRoot)
         self.storageURL = root.appendingPathComponent("vectors.bin")
+        self.journalURL = root.appendingPathComponent("vectors.journal")
     }
 
     // MARK: - Lifecycle
@@ -295,6 +467,12 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
                 Log.warning("[AcceleratedVectorEngine] Vector file unusable, rebuilding from scratch: \(error.localizedDescription)", category: .search)
                 source = .unreadableDiscarded
             }
+        }
+
+        if source == .legacyDiscarded || source == .unreadableDiscarded {
+            try? FileManager.default.removeItem(at: journalURL)
+        } else if replayJournal(frameIDs: &ids, vectors: &vectors), source == .freshStart {
+            source = .selfDescribing
         }
 
         // 3. Reconcile the file against the registry
@@ -433,7 +611,8 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
             pendingMetadataFrameIDs.append(frameID)
         }
 
-        // Batch/debounce the full-buffer rewrite instead of persisting on every vector.
+        // Batch/debounce the write instead of persisting on every vector.
+        unwrittenFrameIDs.append(frameID)
         recordDirtyChangeAndSchedulePersist()
     }
 
@@ -454,6 +633,7 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
             frameIndexLookup[id] = i
         }
 
+        unwrittenFrameIDs.append(frameID)
         recordDirtyChangeAndSchedulePersist()
     }
 
@@ -466,7 +646,10 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
         vectorBuffer.removeAll()
         frameIDMap.removeAll()
         frameIndexLookup.removeAll()
+        unwrittenFrameIDs.removeAll()
+        journalRecordCount = 0
         try? FileManager.default.removeItem(at: storageURL)
+        try? FileManager.default.removeItem(at: journalURL)
     }
 
     /// Forces any pending batched writes to disk immediately. Callers that drive a bounded
@@ -478,7 +661,7 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
         pendingPersistTask = nil
         guard dirtyChangeCount > 0 else { return }
         do {
-            try persistToDisk()
+            try persistPendingChanges()
             dirtyChangeCount = 0
             consecutivePersistFailures = 0
             commitPendingMetadata()
@@ -624,13 +807,80 @@ public actor AcceleratedVectorEngine: AcceleratedVectorEngineProtocol {
         }
     }
 
+    /// Journal size at which it is folded back into `vectors.bin`. Scales with the index so the
+    /// rewrite cost per added vector stays constant however large the index grows.
+    private var compactionThreshold: Int {
+        max(minimumCompactionRecords, frameIDMap.count / 10)
+    }
+
+    private func persistPendingChanges() throws {
+        guard FileManager.default.fileExists(atPath: storageURL.path),
+              journalRecordCount + unwrittenFrameIDs.count < compactionThreshold else {
+            try persistToDisk()
+            return
+        }
+        try appendToJournal()
+    }
+
+    /// Full rewrite of `vectors.bin`, which makes the journal redundant.
     private func persistToDisk() throws {
-        let data = VectorIndexFile.encode(
+        try VectorIndexFile.write(
             frameIDs: frameIDMap.map(\.value),
             vectors: vectorBuffer,
-            dimensions: dimensions
+            dimensions: dimensions,
+            to: storageURL
         )
-        try data.write(to: storageURL, options: .atomic)
+        try? FileManager.default.removeItem(at: journalURL)
+        journalRecordCount = 0
+        unwrittenFrameIDs.removeAll()
+        fullRewriteCount += 1
+    }
+
+    private func appendToJournal() throws {
+        var seen = Set<FrameID>()
+        var records = Data()
+        var recordCount = 0
+        for frameID in unwrittenFrameIDs where seen.insert(frameID).inserted {
+            let vector = frameIndexLookup[frameID].map { row in
+                Array(vectorBuffer[(row * dimensions)..<((row + 1) * dimensions)])
+            }
+            VectorIndexJournal.append(.init(frameID: frameID.value, vector: vector), to: &records)
+            recordCount += 1
+        }
+
+        if !FileManager.default.fileExists(atPath: journalURL.path) {
+            try VectorIndexJournal.header(dimensions: dimensions).write(to: journalURL, options: .atomic)
+        }
+        let handle = try FileHandle(forWritingTo: journalURL)
+        defer { try? handle.close() }
+        let previousEnd = try handle.seekToEnd()
+        do {
+            try handle.write(contentsOf: records)
+        } catch {
+            // A half-written record would misalign every append after it.
+            try? handle.truncate(atOffset: previousEnd)
+            throw error
+        }
+        journalRecordCount += recordCount
+        unwrittenFrameIDs.removeAll()
+    }
+
+    /// Folds journaled changes into the just-loaded arrays. Returns true if a journal applied.
+    private func replayJournal(frameIDs: inout [Int64], vectors: inout [Float]) -> Bool {
+        journalRecordCount = 0
+        guard let data = try? Data(contentsOf: journalURL) else { return false }
+        guard let decoded = VectorIndexJournal.decode(data, expectedDimensions: dimensions) else {
+            Log.warning("[AcceleratedVectorEngine] Discarding unreadable vector journal", category: .search)
+            try? FileManager.default.removeItem(at: journalURL)
+            return false
+        }
+        if decoded.validByteCount < data.count, let handle = try? FileHandle(forWritingTo: journalURL) {
+            try? handle.truncate(atOffset: UInt64(decoded.validByteCount))
+            try? handle.close()
+        }
+        VectorIndexJournal.replay(decoded.operations, frameIDs: &frameIDs, vectors: &vectors, dimensions: dimensions)
+        journalRecordCount = decoded.operations.count
+        return !decoded.operations.isEmpty
     }
 
     /// Writes the registry rows queued since the last successful file write. Failures only log:

@@ -48,7 +48,7 @@ Search/
     └── TestLogger.swift
 ```
 
-CMS persistence lives outside this directory: `Database/Queries/CognitiveMemoryQueries.swift`, `Database/Migrations/V21_CognitiveMemorySystem.swift`, and the shared protocols in `Shared/Protocols/CognitiveMemoryProtocols.swift` (`CognitiveSessionizerProtocol`, `EntityMeshProtocol`, `AcceleratedVectorEngineProtocol`, `CognitiveReasonerProtocol`).
+Dense vectors persist as `vectors.bin` plus an append-only `vectors.journal` under the storage root (`VectorSearch/AcceleratedVectorEngine.swift`); anything that copies or deletes one must handle both. CMS persistence lives outside this directory: `Database/Queries/CognitiveMemoryQueries.swift`, `Database/Migrations/V21_CognitiveMemorySystem.swift`, and the shared protocols in `Shared/Protocols/CognitiveMemoryProtocols.swift` (`CognitiveSessionizerProtocol`, `EntityMeshProtocol`, `AcceleratedVectorEngineProtocol`, `CognitiveReasonerProtocol`).
 
 ## Protocols You Must Implement
 
