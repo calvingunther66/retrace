@@ -107,7 +107,8 @@ UI/
 │   ├── AppMetadataCache.swift           # App name/icon lookup caches and app icon view
 │   ├── FaviconProvider.swift            # Favicon memory+disk cache and favicon view
 │   ├── FocusableTextInputSupport.swift  # Shared AppKit-backed text input wrapper and right-click deferral helpers for borderless UI surfaces
-│   ├── ProcessCPUMonitor.swift          # Shared process CPU+memory sampler + 24h aggregation service
+│   ├── ProcessCPUMonitor.swift          # Shared process CPU+memory sampler + bounded 12h tally aggregation
+│   ├── ProcessUsageLogCleanup.swift     # Removes the unused raw CPU log older builds left behind, without reading it
 │   ├── ProcessMemoryCardPresentation.swift # Local presentation controller + row builder for memory monitor card
 │   ├── ProcessMonitorModels.swift       # System Monitor snapshot/models + ranking/build helpers
 │   ├── HoverLatchedScrollMonitor.swift  # Shared nested-scroll latch helper for hover-routed inner scroll regions
@@ -169,6 +170,7 @@ UI/
     │   ├── SnapshotRenderer.swift        # Offscreen NSHostingView → PNG renderer (light/dark, 2x) + WCAG contrast helper; output in .build/ui-gallery/
     │   └── DesignSystemGalleryTests.swift # Renders Linen/Dusk components/real views at several widths + token WCAG contrast assertions
     ├── SystemMonitor/                    # System monitor XCTestCase files
+    │   └── ProcessUsageLogCleanupTests.swift # Raw CPU log cleanup leaves tallies and recordings alone
     ├── Timeline/TimelineCoordinatorVisibilityDecisionTests.swift # Timeline coordinator visibility generation/race policy coverage
     ├── Timeline/TimelineCopyFeedbackTests.swift # Timeline copy image/text toast feedback coverage
     ├── Timeline/TimelinePositionRecoveryHintTests.swift # Timeline reopen Cmd+Z recovery hint behavior and policy coverage
