@@ -293,11 +293,18 @@ enum SegmentQueries {
 
         sqlite3_bind_int64(statement, 1, id.value)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW:
+            return try parseVideoRow(statement: statement!)
+        case SQLITE_DONE:
             return nil
+        default:
+            // Callers delete frames whose video row is missing, so a failed read must not look like one.
+            throw DatabaseError.queryFailed(
+                query: sql,
+                underlying: String(cString: sqlite3_errmsg(db))
+            )
         }
-
-        return try parseVideoRow(statement: statement!)
     }
 
     static func findByRelativePathStem(db: OpaquePointer, stem: String) throws -> VideoSegment? {
