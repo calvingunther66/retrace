@@ -31,8 +31,7 @@ Processing/
 │   ├── TileGridConfig.swift       # Tile grid tuning
 │   └── TileOCRProcessor.swift     # Tile OCR processing helpers
 ├── Accessibility/
-│   ├── AccessibilityService.swift  # AccessibilityProtocol implementation
-│   └── TextElementFilter.swift     # Filter relevant text elements
+│   └── AccessibilityService.swift  # AccessibilityProtocol implementation
 │
 ├── TextMerger/
 │   └── TextMerger.swift            # Combine OCR + AX results
@@ -403,13 +402,3 @@ throw ProcessingError.imageConversionFailed
 - Accessibility extraction: <50ms
 - Memory: <200MB during OCR (Vision manages its own memory)
 - Queue: Process frames without falling behind at 0.5fps
-
-## Getting Started
-
-1. Create `Processing/OCR/VisionOCR.swift` with Vision framework
-2. Create `Processing/Accessibility/AccessibilityService.swift`
-3. Create `Processing/TextMerger/TextMerger.swift`
-4. Create `Processing/ProcessingManager.swift` conforming to `ProcessingProtocol`
-5. Write tests with sample images
-
-Start with Vision OCR since it's the core functionality, then add Accessibility support.

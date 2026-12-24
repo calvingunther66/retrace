@@ -196,7 +196,6 @@ retrace/
 ├── CONTRIBUTING.md              # Contribution guidelines
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
-│   ├── release.sh               # End-to-end release automation
 │   ├── create-release.sh        # Release build + packaging helper
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
 │   ├── analyze_ui_trace.py      # Summarises ~/Library/Logs/Retrace/ui-trace.jsonl (hitches, hot frames, storms, MARKs)
@@ -364,7 +363,6 @@ retrace/
     ├── Views/
     │   ├── Dashboard/           # App usage analytics views
     │   ├── FullscreenTimeline/  # Timeline scrubbing & playback (10 views)
-    │   ├── Search/              # Search UI (SearchView, ResultRow, FrameViewer)
     │   ├── Settings/            # Settings shell, support components, and extracted section/action files
     │   │   └── Sections/        # Concern-split settings sections, verification flows, and shared actions
     │   ├── Onboarding/          # Onboarding flow

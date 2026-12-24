@@ -25,11 +25,6 @@ UI/
 │   ├── UIBreadcrumbs.swift             # NSEvent monitor (no key characters), window/app/workspace/app-defined notifications
 │   └── ProcessSampler.swift            # 1s tick: frame stats, CPU, main-thread CPU, footprint, hot threads (+ bgstack samples)
 ├── Views/
-│   ├── Timeline/
-│   │   ├── TimelineView.swift           # Main timeline scrubber
-│   │   ├── TimelineBar.swift            # Horizontal scrollable bar
-│   │   ├── FrameThumbnail.swift         # Individual frame preview
-│   │   └── SessionIndicator.swift       # App session markers
 │   ├── FullscreenTimeline/
 │   │   ├── SpotlightSearchOverlay.swift # Primary search overlay UI
 │   │   ├── SearchFilterBar.swift        # Search filters and controls
@@ -40,8 +35,6 @@ UI/
 │   ├── Dashboard/
 │   │   ├── DashboardView.swift          # Main dashboard
 │   │   ├── ChangelogView.swift          # Appcast-powered release notes view
-│   │   ├── AnalyticsCard.swift          # Stats widgets
-│   │   ├── MigrationPanel.swift         # Import UI
 │   ├── Feedback/
 │   │   ├── FeedbackFormView.swift       # Feedback sheet with form, sending, and success states
 │   │   ├── FeedbackDiagnosticsPresentation.swift # Feedback diagnostics section building + readable formatting helpers
@@ -105,9 +98,10 @@ UI/
 │   ├── RetraceComponents.swift          # RetraceBadge, RetraceMeter, RetraceSwitchStyle, RetraceField, RetraceTile, RetraceSectionHeader
 │   ├── RetraceFontRegistry.swift        # One-time bundled font registration with system serif/mono fallback
 │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
-│   ├── BoundingBoxOverlay.swift         # Text region highlighting
+│   ├── AnalyticsCard.swift              # Stats widgets
+│   ├── MigrationPanel.swift             # Import UI
+│   ├── SessionIndicator.swift           # App session markers
 │   ├── CrashRecoveryManager.swift       # App-side SMAppService/XPC lifecycle manager
-│   ├── SessionTimeline.swift            # App session visualization
 │   ├── DeeplinkHandler.swift            # URL scheme routing
 │   ├── LaunchMenuRouting.swift          # Shared dashboard/timeline/settings/system-monitor routing and frontmost-window checks for app/status menus
 │   ├── AppMetadataCache.swift           # App name/icon lookup caches and app icon view
@@ -134,7 +128,6 @@ UI/
 │   ├── FeedbackViewModel.swift          # Feedback form state, diagnostics, export, submission
 │   ├── FeedbackSubmissionProgress.swift # Feedback submission stage copy/progress metadata
 │   ├── QuickCommentComposerViewModel.swift # Standalone quick-comment target, tag, attachment, and submit state
-│   ├── SettingsViewModel.swift
 │   └── Settings/
 │       ├── SettingsShellViewModel.swift
 │       ├── GeneralSettingsViewModel.swift
@@ -674,20 +667,6 @@ You depend on:
 
 - `UI/` - All files in this directory
 - Do NOT modify files in other modules
-
-## Getting Started
-
-1. Create SwiftUI views starting with `TimelineView`
-2. Implement `DeeplinkHandler` for URL routing
-3. Build `SpotlightSearchOverlay` with FTS integration
-4. Add `BoundingBoxOverlay` component
-5. Create `SettingsView` with all preferences
-6. Build `DashboardView` with analytics
-7. Add keyboard shortcut handling
-8. Add UI tests for behaviorally significant flows when warranted
-
-Focus on getting the timeline + search working first before polishing dashboard/settings.
-
 
 ## UI Diagnostics (dev-only deep trace)
 
