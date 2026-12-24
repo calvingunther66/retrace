@@ -41,6 +41,7 @@ Processing/
     ├── OCRMemoryBackpressurePolicyTests.swift # OCR memory backpressure threshold/default coverage
     ├── PhraseLevelRedactionTests.swift        # Manual + automatic OCR phrase-level redaction coverage
     ├── VisionOCRWarmUpTests.swift             # Warm-up gate single-flight/reset semantics + breaker trip
+    ├── OCRCircuitBreakerTests.swift           # Breaker threshold, streak reset, stays tripped until reset(), concurrent timeouts
     ├── RewriteRetryPolicyTests.swift          # Bounded automatic rewrite retry coverage
     ├── SemanticFrameGrouperTests.swift        # Grouping caps/anchor/priority-order + backoff ladder
     ├── SemanticBatchControllerTests.swift     # Batch controller invariants on the real 600-request failure history
