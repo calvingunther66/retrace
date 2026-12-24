@@ -207,6 +207,8 @@ public class DashboardViewModel: ObservableObject {
     @Published var recentCrashReport: DashboardCrashReportSummary?
     @Published var recentWALFailureCrash: WALFailureCrashReportSummary?
     @Published var unexpectedRecordingStop: UnexpectedRecordingStopState?
+    /// Recording is on, but recent frames could not be saved and Retrace is retrying.
+    @Published var isRecordingInterrupted = false
 
     // Track user dismissals — re-nag after 30 minutes
     private var accessibilityDismissedUntil: Date?
@@ -364,7 +366,9 @@ public class DashboardViewModel: ObservableObject {
     private func updateRecordingStatus(force: Bool = false) {
         guard force || !isRecordingToggleInFlight else { return }
         // Read from thread-safe holder to avoid actor hops and keep UI updates responsive.
-        assignIfChanged(\.isRecording, coordinator.statusHolder.status.isRunning)
+        let status = coordinator.statusHolder.status
+        assignIfChanged(\.isRecording, status.isRunning)
+        assignIfChanged(\.isRecordingInterrupted, status.isInterrupted)
     }
 
     private func updatePauseStatus() {

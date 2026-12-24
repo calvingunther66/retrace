@@ -34,9 +34,7 @@ struct SettingsSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ textField: NSTextField, context: Context) {
-        if textField.stringValue != text {
-            textField.stringValue = text
-        }
+        textField.applyBoundText(text)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }

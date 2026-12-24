@@ -3,6 +3,17 @@ import Database
 @testable import App
 
 final class FeedbackRecentMetricSupportTests: XCTestCase {
+    func testRecordingRecoveryEventsExportOnlyActionAndReason() {
+        let events = FeedbackRecentMetricSupport.sanitize([
+            .init(
+                metricType: .recordingRecoveryAction,
+                timestamp: Date(timeIntervalSince1970: 1_774_800_000),
+                metadata: #"{"action":"interrupted","reason":"STORAGE_002","path":"/Users/someone/private.bin"}"#
+            )
+        ])
+        XCTAssertEqual(events.first?.details, ["action": "interrupted", "reason": "STORAGE_002"])
+    }
+
     func testSanitizeRecentMetricEventsRedactsLegacySensitiveMetadata() {
         let events: [DailyMetricsQueries.RecentEvent] = [
             .init(

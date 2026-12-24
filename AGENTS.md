@@ -267,7 +267,7 @@ retrace/
 │   ├── GeneratorCachePolicy.swift # Idle/LRU eviction for AVAssetImageGenerator caches
 │   ├── StorageModuleError.swift # Storage-local error cases
 │   ├── Audio/                   # AudioSegmentWriter (dormant, audio not wired in)
-│   ├── FileManager/             # DirectoryManager (chunks layout), StorageHealthMonitor
+│   ├── FileManager/             # DirectoryManager (chunks layout), StorageHealthMonitor, TemporaryVideoLink (scoped .mp4 reader links)
 │   ├── VideoEncoder/            # HEVC video encoding
 │   ├── WAL/                     # Write-Ahead Log (WALManager, RecoveryManager)
 │   └── Tests/
@@ -275,7 +275,7 @@ retrace/
 ├── Capture/                     # CGWindowList one-shot capture + priority scheduler (no ScreenCaptureKit stream)
 │   ├── AGENTS.md
 │   ├── CaptureManager.swift     # Priority scheduler (interval p1 / window change p2 / click p3), dedup pipeline
-│   ├── ScreenCapture/           # CGWindowListCapture, Display/DisplaySwitch/MouseClick/Permission/ScreenLock monitors, PrivateWindowDetector, ExclusionPatternMatcher
+│   ├── ScreenCapture/           # CGWindowListCapture, Display/DisplaySwitch/MouseClick/Permission/ScreenLock monitors, PrivateWindowDetector, ExclusionPatternMatcher, ExcludedWindowMasker (drops the frame if masking fails), WindowServerAccess
 │   ├── Input/                   # Input event logging: aggregator, listen-only tap monitor, AX/display context provider, fail-closed privacy policy (off by default)
 │   ├── Audio/                   # Audio capture (dormant: built but not wired into ServiceContainer)
 │   ├── Deduplication/           # Sampled-pixel FrameDeduplicator (PerceptualHash.swift dHash is unreferenced)
@@ -350,6 +350,7 @@ retrace/
 │       ├── MasterKeyManagerTests.swift
 │       ├── ServiceContainerRewindCutoffTests.swift # Rewind cutoff defaults and latest-frame probe coverage
 │       ├── TestLogger.swift
+│       ├── RecordingRecoveryTests.swift # Real pipeline, storage and DB: failed inserts, storage outages, bad frames, stop/timeline during an outage
 │       ├── TimelineStillDiskWriterTests.swift
 │       └── UnexpectedRecordingStopHeuristicTests.swift # Unexpected-stop watchdog heuristic coverage
 │
@@ -369,6 +370,7 @@ retrace/
     │   ├── RetraceComponents.swift # Badge, Meter, Switch, Field, Tile, SectionHeader
     │   ├── RetraceFontRegistry.swift # One-time registration of bundled fonts
     │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
+    │   ├── CapturedURLPolicy.swift # HTTP(S)-only check before opening links found in recordings
     │   ├── HoverLatchedScrollMonitor.swift # Shared nested-scroll latch helper for hover-routed inner scroll regions
     │   └── ProcessMonitorModels.swift # System Monitor snapshot/models + ranking helpers
     ├── ViewModels/              # View models (Dashboard, Search, Timeline, Feedback, Settings)

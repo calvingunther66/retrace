@@ -3498,7 +3498,7 @@ public actor FrameProcessingQueue {
 
     /// Verify a frame is truly unrecoverable before deletion
     /// Returns true only if we're certain the video data cannot be recovered
-    private func verifyFrameIsUnrecoverable(frameID: Int64, error: Error) async -> Bool {
+    func verifyFrameIsUnrecoverable(frameID: Int64, error: Error) async -> Bool {
         let errorDesc = error.localizedDescription
 
         // SAFETY CHECK 1: Only delete for specific known-unrecoverable error types
@@ -3516,8 +3516,16 @@ public actor FrameProcessingQueue {
         }
 
         // SAFETY CHECK 3: Verify the video segment exists in DB
-        guard let videoSegment = try? await databaseManager.getVideoSegment(id: frameRef.videoID) else {
-            return true  // Video record doesn't exist, frame is orphaned
+        let videoSegment: VideoSegment
+        do {
+            guard let existing = try await databaseManager.getVideoSegment(id: frameRef.videoID) else {
+                return true  // The lookup worked and the video row is gone, so the frame is orphaned
+            }
+            videoSegment = existing
+        } catch {
+            // A failed read says nothing about the video. Keep the frame.
+            Log.warning("[Queue] Could not look up the video for frame \(frameID); keeping the frame", category: .processing)
+            return false
         }
 
         // SAFETY CHECK 4: Extract segment ID and verify file state

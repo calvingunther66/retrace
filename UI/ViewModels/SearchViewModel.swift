@@ -1682,7 +1682,7 @@ public class SearchViewModel: ObservableObject {
         } catch is CancellationError {
             isLoadingMore = false
         } catch {
-            Log.error("[SearchViewModel] Load more failed: \(error.localizedDescription)", category: .ui)
+            Log.error("[SearchViewModel] Load more failed: \((error as? any RetraceError)?.errorCode ?? String(describing: type(of: error)))", category: .ui)
             isLoadingMore = false
         }
     }
@@ -2773,7 +2773,7 @@ public class SearchViewModel: ObservableObject {
         if !pack.isEmpty {
             let df = DateFormatter()
             df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            Log.info("[SearchViewModel] AI evidence planner: \(pack.plan.summary) → \(pack.evidence.count) frames in \(Int(pack.timingsMs["total"] ?? 0))ms", category: .search)
+            Log.info("[SearchViewModel] AI evidence planner: facets=\(pack.plan.facets.count) apps=\(pack.plan.apps.count) → \(pack.evidence.count) frames in \(Int(pack.timingsMs["total"] ?? 0))ms", category: .search)
             return ResolvedAIContext(
                 frames: pack.contextFrames(),
                 preamble: pack.promptPreamble(),
@@ -2783,7 +2783,7 @@ public class SearchViewModel: ObservableObject {
                 pack: pack
             )
         }
-        Log.info("[SearchViewModel] AI evidence planner found nothing (\(pack.plan.summary)); using legacy context paths", category: .search)
+        Log.info("[SearchViewModel] AI evidence planner found nothing (facets=\(pack.plan.facets.count) apps=\(pack.plan.apps.count)); using legacy context paths", category: .search)
         let legacy = await resolveContextFrames(initial: initial, question: question)
         return ResolvedAIContext(frames: legacy, preamble: nil, planSummary: pack.plan.summary + " (legacy fallback)", notes: pack.notes)
     }

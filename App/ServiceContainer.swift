@@ -41,6 +41,19 @@ public actor ServiceContainer {
     public var dataAdapter: DataAdapter?
     public var processingQueue: FrameProcessingQueue?
 
+    #if DEBUG
+    /// Gives pipeline tests the real queue without starting workers or optional data sources.
+    func prepareProcessingQueueForTesting() {
+        processingQueue = FrameProcessingQueue(
+            database: database,
+            storage: storage,
+            processing: processing,
+            search: search,
+            config: .default
+        )
+    }
+    #endif
+
     // MARK: - Configuration
 
     private let databasePath: String

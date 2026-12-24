@@ -1493,6 +1493,9 @@ public class MenuBarManager: ObservableObject {
     public func syncWithCoordinator() {
         // Read status directly from thread-safe holder - no actor hop needed
         let status = coordinator.statusHolder.status
+        statusItem?.button?.toolTip = status.isInterrupted
+            ? "Retrace can't save recordings right now and is retrying"
+            : nil
         if status.isRunning {
             isPausedByUser = false
             if scheduledResumeDate != nil {

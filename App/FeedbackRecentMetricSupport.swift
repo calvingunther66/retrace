@@ -165,6 +165,8 @@ enum FeedbackRecentMetricSupport {
             return "Video quality updated"
         case .unexpectedRecordingStopAction:
             return "Unexpected recording stop"
+        case .recordingRecoveryAction:
+            return "Recording recovery"
         case .debugCaptureInterruptionTriggered:
             return "Debug capture interruption"
         case .debugEncodingInterruptionTriggered:
@@ -233,6 +235,11 @@ enum FeedbackRecentMetricSupport {
             return allowlistedDetails(
                 from: payload,
                 keys: ["action", "reportAgeSeconds"]
+            )
+        case .recordingRecoveryAction:
+            return allowlistedDetails(
+                from: payload,
+                keys: ["action", "reason"]
             )
         case .unexpectedRecordingStopAction:
             return allowlistedDetails(

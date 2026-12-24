@@ -377,6 +377,10 @@ extension VisionOCR {
 }
 ```
 
+## Deleting Unreadable Frames
+
+`FrameProcessingQueue.verifyFrameIsUnrecoverable` decides whether a frame is deleted. A failed database read is never evidence that a video is gone: only a successful lookup that finds no row is.
+
 ## Error Handling
 
 Use errors from `Shared/Models/Errors.swift`:

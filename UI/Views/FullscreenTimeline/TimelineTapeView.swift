@@ -1124,8 +1124,8 @@ struct CurrentAppBadge: View {
 
     /// Check if we have a valid URL to open
     var hasOpenableURL: Bool {
-        guard let urlString = currentBrowserURL, !urlString.isEmpty else { return false }
-        return URL(string: urlString) != nil
+        guard let urlString = currentBrowserURL else { return false }
+        return CapturedURLPolicy.webURL(urlString) != nil
     }
 
     /// Why the current frame was redacted (if applicable)
@@ -2582,7 +2582,7 @@ struct DateSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ textField: FocusableTextField, context: Context) {
-        textField.stringValue = text
+        textField.applyBoundText(text)
         context.coordinator.updateCaretVisibility(
             for: textField,
             isCalendarSelected: isCalendarSelected()

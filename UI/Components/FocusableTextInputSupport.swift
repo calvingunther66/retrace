@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+extension NSTextField {
+    /// Write a bound value into the field, unless an input method is composing text in it:
+    /// replacing the string then would commit or discard the unfinished characters.
+    func applyBoundText(_ text: String) {
+        let isComposing = (currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+        guard !isComposing, stringValue != text else { return }
+        stringValue = text
+    }
+}
+
 final class FocusableTextField: NSTextField {
     override var acceptsFirstResponder: Bool { true }
 
@@ -46,6 +56,17 @@ final class FocusableTextField: NSTextField {
         guard modifiers == [.command],
               let key = event.charactersIgnoringModifiers?.lowercased() else {
             return super.performKeyEquivalent(with: event)
+        }
+
+        // AppKit also asks unfocused sibling views to resolve key equivalents.
+        // Only the current input may handle editing shortcuts; otherwise an
+        // earlier field can steal focus and paste into the wrong filter.
+        if ["a", "c", "x", "v"].contains(key) {
+            guard let window,
+                  window.firstResponder === self ||
+                    (currentEditor() != nil && window.firstResponder === currentEditor()) else {
+                return false
+            }
         }
 
         switch key {
@@ -118,9 +139,7 @@ struct FocusableTextInput: NSViewRepresentable {
     }
 
     func updateNSView(_ textField: FocusableTextField, context: Context) {
-        if textField.stringValue != text {
-            textField.stringValue = text
-        }
+        textField.applyBoundText(text)
         configure(textField, coordinator: context.coordinator)
         syncFocusIfNeeded(for: textField)
     }

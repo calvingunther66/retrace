@@ -713,8 +713,123 @@ final class CaptureTriggerSchedulingTests: XCTestCase {
         XCTAssertEqual(finalCollectedFrameCount, 2)
     }
 
+    func testMetadataEnrichmentDoesNotCopyAnotherAppsTitleOrURL() async throws {
+        let frame = try await captureWithMetadataFallback(
+            capturedBundleID: "com.example.editor",
+            lookupBundleID: "com.example.messenger"
+        )
+        XCTAssertEqual(frame.metadata.appBundleID, "com.example.editor")
+        XCTAssertNil(frame.metadata.appName)
+        XCTAssertNil(frame.metadata.windowName)
+        XCTAssertNil(frame.metadata.browserURL)
+        XCTAssertEqual(frame.metadata.displayID, 1)
+    }
+
+    func testMetadataEnrichmentCanFillMissingFieldsFromTheSameApp() async throws {
+        let frame = try await captureWithMetadataFallback(
+            capturedBundleID: "com.example.editor",
+            lookupBundleID: "com.example.editor"
+        )
+        XCTAssertEqual(frame.metadata.windowName, "Example document")
+        XCTAssertEqual(frame.metadata.browserURL, "https://example.com/document")
+    }
+
+    func testMetadataEnrichmentCanSupplyAnEntireMissingAppIdentity() async throws {
+        let frame = try await captureWithMetadataFallback(
+            capturedBundleID: nil,
+            lookupBundleID: "com.example.editor"
+        )
+        XCTAssertEqual(frame.metadata.appBundleID, "com.example.editor")
+        XCTAssertEqual(frame.metadata.windowName, "Example document")
+    }
+
+    private func captureWithMetadataFallback(
+        capturedBundleID: String?,
+        lookupBundleID: String
+    ) async throws -> CapturedFrame {
+        let mouseClickMonitor = FakeMouseClickMonitor(startResult: true)
+        let collector = FrameCollector()
+        let manager = makeManager(
+            backend: FakeScreenCaptureBackend(
+                frames: [makeFrame(displayID: 1, pixelValue: 20, appBundleID: capturedBundleID)]
+            ),
+            displayMonitor: FakeDisplayMonitor(activeDisplayID: 1, hasPermission: true),
+            displaySwitchMonitor: FakeDisplaySwitchMonitor(),
+            mouseClickMonitor: mouseClickMonitor,
+            appInfoProvider: FakeAppInfoProvider(
+                metadata: FrameMetadata(
+                    appBundleID: lookupBundleID,
+                    appName: "Example app",
+                    windowName: "Example document",
+                    browserURL: "https://example.com/document",
+                    displayID: 1
+                )
+            )
+        )
+
+        try await manager.startCapture(config: testConfig(captureIntervalSeconds: 0))
+        let streamTask = collectFrames(from: await manager.frameStream, into: collector)
+        defer { streamTask.cancel() }
+        await mouseClickMonitor.emitMouseUp()
+        for _ in 0..<200 {
+            if await collector.count() > 0 { break }
+            try await sleep(milliseconds: 10)
+        }
+        try await manager.stopCapture()
+        let frame = await collector.lastFrame()
+        return try XCTUnwrap(frame)
+    }
+
+    func testRecordingContinuesAfterFramesAreDroppedForPrivacy() async throws {
+        let droppedReads = 3
+        let reads = ReadCounter()
+        let capture = CGWindowListCapture(windowServer: WindowServerAccess(
+            onScreenWindows: { reads.next() <= droppedReads ? nil : [] },
+            displayImage: { _ in
+                CGContext(
+                    data: nil,
+                    width: 4,
+                    height: 4,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 16,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )?.makeImage()
+            },
+            displayBounds: { _ in CGRect(x: 0, y: 0, width: 4, height: 4) }
+        ))
+        let collector = FrameCollector()
+        let manager = makeManager(
+            backend: capture,
+            displayMonitor: FakeDisplayMonitor(activeDisplayID: 1, hasPermission: true),
+            displaySwitchMonitor: FakeDisplaySwitchMonitor(),
+            mouseClickMonitor: FakeMouseClickMonitor(startResult: true)
+        )
+
+        try await manager.startCapture(
+            config: testConfig(captureIntervalSeconds: 0.03).updating(excludedAppBundleIDs: ["com.example.vault"])
+        )
+        let stream = await manager.frameStream
+        let streamTask = collectFrames(from: stream, into: collector)
+        defer {
+            streamTask.cancel()
+            Task { try? await manager.stopCapture() }
+        }
+
+        for _ in 0..<100 {
+            if await collector.count() > 0 { break }
+            try await sleep(milliseconds: 20)
+        }
+
+        let frameCount = await collector.count()
+        let isCapturing = await manager.isCapturing
+        XCTAssertGreaterThan(frameCount, 0)
+        XCTAssertGreaterThan(reads.count, droppedReads)
+        XCTAssertTrue(isCapturing)
+    }
+
     private func makeManager(
-        backend: FakeScreenCaptureBackend,
+        backend: any ScreenCaptureBackend,
         displayMonitor: FakeDisplayMonitor,
         displaySwitchMonitor: FakeDisplaySwitchMonitor,
         mouseClickMonitor: FakeMouseClickMonitor,
@@ -881,6 +996,22 @@ final class MouseClickMonitorTests: XCTestCase {
         let launchCount = await launcher.launchCount()
         XCTAssertFalse(started)
         XCTAssertEqual(launchCount, 1)
+    }
+}
+
+private final class ReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.withLock { value }
+    }
+
+    func next() -> Int {
+        lock.withLock {
+            value += 1
+            return value
+        }
     }
 }
 
