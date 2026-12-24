@@ -254,7 +254,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     enum TerminateAction: Equatable {
-        case terminateNow
+        case waitForInFlightFlush
         case flushForSystemPowerOff
         case flushSkippingConfirmation
         case presentConfirmation
@@ -281,9 +281,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isActivationRevealInFlight = false
     private var isInitialized = false
     private var isTerminationFlushInProgress = false
-    private var isTerminationDecisionInProgress = false
+    private var quitAlert: NSAlert?
+    private var isTerminationDecisionInProgress: Bool { quitAlert != nil }
     private var bypassQuitConfirmationPromptOnce = false
-    private var systemIsPoweringOff = false
+    private var systemPowerOffAnnouncedAt: Date?
+    /// How long a power-off announcement alone may skip the quit confirmation. macOS never says
+    /// that a shutdown was cancelled, so the announcement has to expire. A slower shutdown is
+    /// still recognised by the reason in its quit event.
+    static let systemPowerOffAnnouncementLifetime: TimeInterval = 60
     private var singleInstanceLockFileDescriptor: CInt = -1
     private var aboutWindowController: NSWindowController?
     private let settingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
@@ -1035,21 +1040,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         switch Self.terminateAction(
-            systemIsPoweringOff: systemIsPoweringOff,
+            systemIsPoweringOff: Self.isSystemPoweringOff(
+                quitEvent: NSAppleEventManager.shared().currentAppleEvent,
+                announcedAt: systemPowerOffAnnouncedAt
+            ),
             isTerminationFlushInProgress: isTerminationFlushInProgress,
             isTerminationDecisionInProgress: isTerminationDecisionInProgress,
             bypassQuitConfirmationPromptOnce: bypassQuitConfirmationPromptOnce
         ) {
-        case .terminateNow:
-            return .terminateNow
-        case .waitForInFlightDecision:
+        case .waitForInFlightFlush, .waitForInFlightDecision:
             return .terminateLater
         case .flushForSystemPowerOff:
             // No user to confirm during logout/restart/shutdown: flush straight
             // through so the crash-recovery helper sees an expected exit instead
             // of a crash. A modal here would block termination until the system
             // force-kills the app, wedging the next launch.
-            isTerminationDecisionInProgress = false
+            dismissPendingQuitAlert(sender)
             Log.info("[AppDelegate] Bypassing quit confirmation for system power-off", category: .app)
             beginTerminationFlush()
             return .terminateLater
@@ -1058,7 +1064,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             beginTerminationFlush()
             return .terminateLater
         case .presentConfirmation:
-            isTerminationDecisionInProgress = true
             presentQuitConfirmationAlert()
             return .terminateLater
         }
@@ -1071,7 +1076,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bypassQuitConfirmationPromptOnce: Bool
     ) -> TerminateAction {
         if isTerminationFlushInProgress {
-            return .terminateNow
+            // The flush is time-limited and replies when done. Exiting before it ends could skip
+            // the expected-exit handoff, and the crash-recovery helper would relaunch the app.
+            return .waitForInFlightFlush
         }
         if systemIsPoweringOff {
             return .flushForSystemPowerOff
@@ -1085,8 +1092,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return .presentConfirmation
     }
 
+    /// Whether a quit event says that macOS is shutting down, restarting or logging out.
+    static func isSystemQuit(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEQuitApplication,
+              let reason = event.attributeDescriptor(forKeyword: kAEQuitReason)
+                ?? event.paramDescriptor(forKeyword: kAEQuitReason) else {
+            return false
+        }
+        switch reason.enumCodeValue {
+        case kAEShutDown, kAERestart, kAEReallyLogOut:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func isSystemPoweringOff(
+        quitEvent: NSAppleEventDescriptor?,
+        announcedAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        if isSystemQuit(quitEvent) { return true }
+        guard let announcedAt else { return false }
+        return (0..<systemPowerOffAnnouncementLifetime).contains(now.timeIntervalSince(announcedAt))
+    }
+
+    /// A system quit supersedes a manual quit that is still waiting for an answer.
+    private func dismissPendingQuitAlert(_ sender: NSApplication) {
+        guard let alert = quitAlert else { return }
+        quitAlert = nil
+        if let parent = alert.window.sheetParent {
+            parent.endSheet(alert.window)
+        } else if sender.modalWindow === alert.window {
+            sender.abortModal()
+        }
+    }
+
     private func handleSystemPowerOff() {
-        systemIsPoweringOff = true
+        systemPowerOffAnnouncedAt = Date()
         Log.info("[AppDelegate] System power-off requested - quit confirmation will be bypassed", category: .app)
     }
 
@@ -1130,6 +1173,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Log.info("[AppDelegate] Presenting standard quit confirmation alert", category: .app)
 
         let alert = Self.makeQuitConfirmationAlert(applicationIcon: NSApp.applicationIconImage)
+        quitAlert = alert
         styleQuitAlertPrimaryButton(alert, context: "initial")
         scheduleQuitButtonStyleEnforcement(for: alert, context: "quit-confirmation")
 
@@ -1137,7 +1181,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert.beginSheetModal(for: anchorWindow) { [weak self] response in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.handleQuitAlertResponse(response)
+                    self.handleQuitAlertResponse(response, from: alert)
                 }
             }
             return
@@ -1145,7 +1189,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
-        handleQuitAlertResponse(response)
+        handleQuitAlertResponse(response, from: alert)
     }
 
     static func makeQuitConfirmationAlert(applicationIcon: NSImage?) -> NSAlert {
@@ -1160,7 +1204,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return alert
     }
 
-    private func handleQuitAlertResponse(_ response: NSApplication.ModalResponse) {
+    private func handleQuitAlertResponse(_ response: NSApplication.ModalResponse, from alert: NSAlert) {
+        // Ignore an alert that a system quit already dismissed.
+        guard quitAlert === alert else { return }
+        quitAlert = nil
         let result: QuitConfirmationResult
         switch response {
         case .alertFirstButtonReturn:
@@ -1232,8 +1279,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleQuitConfirmationResult(_ result: QuitConfirmationResult) {
-        isTerminationDecisionInProgress = false
-
         switch result.action {
         case .quit:
             Log.info("[AppDelegate] User confirmed quit", category: .app)
