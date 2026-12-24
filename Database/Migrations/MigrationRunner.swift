@@ -28,6 +28,10 @@ actor MigrationRunner {
 
     /// Run all pending migrations
     func runMigrations() async throws {
+        // Refuse a database written by a newer build BEFORE anything (including the bookkeeping
+        // table creation below) can touch it. Throws `DatabaseSchemaError.schemaNewerThanApp`.
+        try Self.checkSchemaCompatibility(db: db)
+
         // Ensure schema_migrations table exists
         try createMigrationsTableIfNeeded()
 
@@ -85,8 +89,12 @@ actor MigrationRunner {
     }
 
     private func getAllMigrations() -> [Migration] {
-        // Return all migration instances in order
-        // New migrations should be added to this array
+        Self.makeAllMigrations()
+    }
+
+    /// All migration instances in order. New migrations should be added to this array.
+    /// Static so the newer-schema guard can ask "which versions does this build know?" without a runner.
+    static func makeAllMigrations() -> [Migration] {
         [
             V1_InitialSchema(),
             V2_UnfinalisedVideoTracking(),
@@ -107,15 +115,21 @@ actor MigrationRunner {
             V17_FrameCaptureTrigger(),
             V18_DailyMetricsRecencyIndex(),
             V19_FrameEncodedAt(),
-            V20_ArchiveTier()
+            V20_SemanticIndex(),
+            V21_CognitiveMemorySystem(),
+            V22_MemoryEntityTypeScopedUniqueness(),
+            V23_SemanticRequestTelemetry(),
+            V24_InputEvents(),
+            V25_SemanticQueueIndex(),
+            V26_ArchiveTier()
         ]
     }
 
     private func runMigration(_ migration: Migration) async throws {
         let version = migration.version
 
-        // Begin transaction
-        try executeSQL("BEGIN TRANSACTION;")
+        // Begin transaction (DAT-03: IMMEDIATE acquires write lock up front to prevent WAL busy conflicts)
+        try executeSQL("BEGIN IMMEDIATE TRANSACTION;")
 
         do {
             // Run the migration

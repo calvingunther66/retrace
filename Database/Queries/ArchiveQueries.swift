@@ -4,7 +4,7 @@ import Shared
 
 // MARK: - Archive Tier Queries (spike)
 
-/// SQL queries for the V20 archive tier tables (`archive_bucket`, `archive_membership`,
+/// SQL queries for the V26 archive tier tables (`archive_bucket`, `archive_membership`,
 /// `archive_embedding`). Additive-only: never reads/writes `frame`/`segment`/`node`
 /// except as plain SELECTs to find archival candidates, and never deletes anything --
 /// deletion of hot-tier rows once a bucket is safely uploaded is intentionally left

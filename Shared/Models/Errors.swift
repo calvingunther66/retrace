@@ -206,7 +206,7 @@ public enum ProcessingError: RetraceError {
 
 // MARK: - Transcription Errors
 
-public enum TranscriptionError: Error, Sendable {
+public enum TranscriptionError: RetraceError {
     case notImplemented(String)
     case notInitialized
     case modelLoadFailed(String)
@@ -214,6 +214,37 @@ public enum TranscriptionError: Error, Sendable {
     case apiError(String)
     case invalidResponse
     case audioFormatError
+
+    public var errorCode: String {
+        switch self {
+        case .notImplemented:    return "TRANSCRIPTION_001"
+        case .notInitialized:    return "TRANSCRIPTION_002"
+        case .modelLoadFailed:   return "TRANSCRIPTION_003"
+        case .transcriptionFailed: return "TRANSCRIPTION_004"
+        case .apiError:          return "TRANSCRIPTION_005"
+        case .invalidResponse:   return "TRANSCRIPTION_006"
+        case .audioFormatError:  return "TRANSCRIPTION_007"
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .notImplemented(let detail):
+            return "Transcription not implemented: \(detail)"
+        case .notInitialized:
+            return "Transcription engine not initialized."
+        case .modelLoadFailed(let detail):
+            return "Transcription model load failed: \(detail)"
+        case .transcriptionFailed:
+            return "Transcription processing failed."
+        case .apiError(let detail):
+            return "Transcription API error: \(detail)"
+        case .invalidResponse:
+            return "Invalid transcription response."
+        case .audioFormatError:
+            return "Unsupported audio format for transcription."
+        }
+    }
 }
 
 // MARK: - Search Errors
@@ -223,6 +254,8 @@ public enum SearchError: RetraceError {
     case indexNotReady
     case embeddingFailed(underlying: String)
     case modelLoadFailed(modelName: String)
+    /// A search/read ran past its deadline and was abandoned or interrupted (distinct from "no matches").
+    case timeout(operation: String, afterMs: Int)
 
     public var errorCode: String {
         switch self {
@@ -230,6 +263,7 @@ public enum SearchError: RetraceError {
         case .indexNotReady: return "SEARCH_002"
         case .embeddingFailed: return "SEARCH_003"
         case .modelLoadFailed: return "SEARCH_004"
+        case .timeout: return "SEARCH_005"
         }
     }
 
@@ -243,6 +277,8 @@ public enum SearchError: RetraceError {
             return "Text embedding failed: \(underlying)"
         case .modelLoadFailed(let modelName):
             return "Failed to load ML model: \(modelName)"
+        case .timeout(let operation, let afterMs):
+            return "Search timed out after \(afterMs) ms: \(operation)"
         }
     }
 }

@@ -2,7 +2,7 @@
 
 You are responsible for the **Database** module of Retrace. Your job is to implement SQLite database operations including schema, migrations, CRUD operations, and full-text search indexing.
 
-**Status**: ✅ Core tables fully implemented (segments, frames, searchRanking FTS5). Uses SQLCipher for optional encryption and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
+**Status**: ✅ Core tables fully implemented (segment, frame, node, video, doc_segment, searchRanking FTS5). Uses SQLCipher for optional encryption and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
 
 ## Your Directory
 
@@ -33,10 +33,16 @@ Database/
 │   ├── V16_ProcessingQueueFrameIDIndex.swift
 │   ├── V17_FrameCaptureTrigger.swift
 │   ├── V18_DailyMetricsRecencyIndex.swift
-│   └── V19_FrameEncodedAt.swift
+│   ├── V19_FrameEncodedAt.swift
+│   ├── V23_SemanticRequestTelemetry.swift  # nullable per-request telemetry columns on semantic_index_requests (V20-V22 not listed above)
+│   ├── V24_InputEvents.swift      # input_event + input_event_ax tables, frame.displayId (idempotent; MigrationSafetyTests re-runs the latest migration)
+│   ├── V25_SemanticQueueIndex.swift # idx_frame_semantic_queue for tier-by-tier selection in SemanticIndexQueries.selectPending
+│   └── V26_ArchiveTier.swift      # archive_bucket, archive_membership, archive_embedding (spike; tables stay empty unless the archive tier is enabled)
 ├── Queries/
+│   ├── ArchiveQueries.swift   # Archive tier candidates, buckets, membership, embeddings
 │   ├── FrameQueries.swift     # Frame CRUD operations
 │   ├── SegmentQueries.swift   # Segment CRUD operations
+│   ├── InputEventQueries.swift # Input events: batch insert, timestamp-based pre/down/post frame linking, fetch, export frame facts, retention delete
 │   └── DocumentQueries.swift  # Document/FTS operations
 └── Tests/
     ├── AsyncQueuePipelineTests.swift
@@ -44,8 +50,12 @@ Database/
     ├── EdgeCaseTests.swift
     ├── FTSManagerTests.swift
     ├── IntegrationTests.swift
+    ├── MigrationTests.swift
     ├── OCRPipelineTests.swift
     ├── QueryBuilderTests.swift
+    ├── SemanticIndexRetryStatusTests.swift  # status-5 restore after failed attempts + V23 telemetry round-trip, per-frame propagated description rows on a real SQLite
+    ├── SemanticPendingSelectionTests.swift  # selectPending equals the sorted query it replaced; every tier seeks the index
+    ├── InputEventTests.swift                # V24 schema/idempotence, round trip, secure-field refusal, strict-pre/down/post linking, FK SET NULL, retention, export frame facts
     └── TestLogger.swift
 ```
 
@@ -64,83 +74,14 @@ Database/
 
 ## Schema Design
 
-### Tables
+The migrations in `Database/Migrations/` define the schema; read them rather than relying on SQL copied into this file. Core tables, created in `V1_InitialSchema.swift`:
 
-```sql
--- Video segments (container files)
-CREATE TABLE segments (
-    id TEXT PRIMARY KEY,           -- SegmentID UUID
-    start_time INTEGER NOT NULL,   -- Unix timestamp ms
-    end_time INTEGER NOT NULL,     -- Unix timestamp ms
-    frame_count INTEGER NOT NULL,
-    file_size_bytes INTEGER NOT NULL,
-    relative_path TEXT NOT NULL,
-    created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
-);
-
--- Individual frames
-CREATE TABLE frames (
-    id TEXT PRIMARY KEY,           -- FrameID UUID
-    segment_id TEXT NOT NULL,      -- FK to segments
-    timestamp INTEGER NOT NULL,    -- Unix timestamp ms
-    frame_index INTEGER NOT NULL,  -- Index within segment
-    duration_ms INTEGER DEFAULT 2000,
-    app_bundle_id TEXT,
-    app_name TEXT,
-    window_title TEXT,
-    browser_url TEXT,
-    created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000),
-    FOREIGN KEY (segment_id) REFERENCES segments(id) ON DELETE CASCADE
-);
-
--- Indexed documents for FTS
-CREATE TABLE documents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    frame_id TEXT NOT NULL UNIQUE, -- FK to frames
-    content TEXT NOT NULL,         -- Full extracted text
-    app_name TEXT,
-    window_title TEXT,
-    browser_url TEXT,
-    timestamp INTEGER NOT NULL,
-    created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000),
-    FOREIGN KEY (frame_id) REFERENCES frames(id) ON DELETE CASCADE
-);
-
--- FTS5 virtual table
-CREATE VIRTUAL TABLE documents_fts USING fts5(
-    content,
-    app_name,
-    window_title,
-    content='documents',
-    content_rowid='id',
-    tokenize='porter unicode61'
-);
-
--- Triggers to keep FTS in sync
-CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN
-    INSERT INTO documents_fts(rowid, content, app_name, window_title)
-    VALUES (new.id, new.content, new.app_name, new.window_title);
-END;
-
-CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
-    INSERT INTO documents_fts(documents_fts, rowid, content, app_name, window_title)
-    VALUES ('delete', old.id, old.content, old.app_name, old.window_title);
-END;
-
-CREATE TRIGGER documents_au AFTER UPDATE ON documents BEGIN
-    INSERT INTO documents_fts(documents_fts, rowid, content, app_name, window_title)
-    VALUES ('delete', old.id, old.content, old.app_name, old.window_title);
-    INSERT INTO documents_fts(rowid, content, app_name, window_title)
-    VALUES (new.id, new.content, new.app_name, new.window_title);
-END;
-
--- Indexes
-CREATE INDEX idx_frames_timestamp ON frames(timestamp);
-CREATE INDEX idx_frames_segment ON frames(segment_id);
-CREATE INDEX idx_frames_app ON frames(app_bundle_id);
-CREATE INDEX idx_segments_time ON segments(start_time, end_time);
-CREATE INDEX idx_documents_timestamp ON documents(timestamp);
-```
+- `segment`: app/window context with start and end dates
+- `frame`: one row per captured frame, linked to `segment` and `video`
+- `node`: OCR bounding boxes for each frame
+- `video`: video file metadata
+- `searchRanking`: FTS5 index over `text`, `otherText` and `title`
+- `doc_segment`: links each FTS row to its segment and frame
 
 ## Key Implementation Details
 
@@ -186,12 +127,15 @@ CREATE TABLE schema_migrations (
 func search(query: String, limit: Int, offset: Int) async throws -> [FTSMatch] {
     let sql = """
         SELECT
-            d.id, d.frame_id, d.timestamp, d.app_name, d.window_title,
-            snippet(documents_fts, 0, '<mark>', '</mark>', '...', 32) as snippet,
-            bm25(documents_fts) as rank
-        FROM documents_fts
-        JOIN documents d ON documents_fts.rowid = d.id
-        WHERE documents_fts MATCH ?
+            searchRanking.rowid, ds.frameId, f.createdAt, s.bundleID, s.windowName,
+            snippet(searchRanking, -1, '<mark>', '</mark>', '...', 16) as snippet,
+            bm25(searchRanking) as rank
+        FROM searchRanking
+        JOIN doc_segment ds ON ds.docid = searchRanking.rowid
+        JOIN frame f ON ds.frameId = f.id
+        JOIN segment s ON f.segmentId = s.id
+        WHERE searchRanking MATCH ?
+          AND ds.docid = (SELECT MAX(d2.docid) FROM doc_segment d2 WHERE d2.frameId = ds.frameId)
         ORDER BY rank
         LIMIT ? OFFSET ?
     """
@@ -233,7 +177,7 @@ throw DatabaseError.connectionFailed(underlying: errorMessage)
 
 We maintain 6 categories of tests, each serving a specific purpose:
 
-#### 1. Schema Validation Tests (`SchemaValidationTests.swift`)
+#### 1. Schema Validation Tests (`SchemaValidationTests.swift.skip`, currently disabled)
 **Purpose:** Verify all SQL statements in `Schema.swift` compile correctly.
 **What they catch:** Typos, syntax errors, missing commas, invalid SQL.
 
@@ -253,7 +197,7 @@ func testCreateFramesTable_IsValidSQL() {
 func testV1Migration_CreatesAllCoreTables() async throws {
     let runner = MigrationRunner(db: db!)
     try runner.runMigrations()
-    XCTAssertTrue(tableExists("frames"))
+    XCTAssertTrue(tableExists("frame"))
 }
 ```
 
@@ -312,7 +256,7 @@ func testNewFeature() async throws {
 
 ```
 Database/Tests/
-├── SchemaValidationTests.swift    # SQL syntax validation
+├── SchemaValidationTests.swift.skip  # SQL syntax validation (disabled, does not run)
 ├── MigrationTests.swift           # Migration execution
 ├── QueryBuilderTests.swift        # Query builder unit tests
 ├── EdgeCaseTests.swift            # Boundaries, nulls, errors
@@ -325,7 +269,7 @@ Database/Tests/
 
 ```bash
 swift test                                    # All tests
-swift test --filter SchemaValidationTests    # Specific file
+swift test --filter MigrationTests           # Specific file
 swift test --filter testFullCaptureToSearchFlow  # Specific test
 ```
 
@@ -364,18 +308,9 @@ swift test --filter testFullCaptureToSearchFlow  # Specific test
 - Database size: <500MB per month of metadata
 - Support 1M+ documents efficiently
 
-## Getting Started
+## Proposed Tables (mostly not implemented)
 
-1. Create `Database/Schema.swift` with table definitions
-2. Create `Database/Migrations/V1_InitialSchema.swift`
-3. Implement `DatabaseManager` conforming to `DatabaseProtocol`
-4. Implement `FTSManager` conforming to `FTSProtocol`
-5. Write tests for all CRUD operations
-6. Write tests for FTS search
-
-Start with the schema and migrations, then build up the query layer.
-
-## Schema Updates (V3)
+No migration creates `app_sessions`, `encoding_queue`, `deletion_queue`, `document_sessions`, `session_segments`, `text_regions` or `audio_captures`, and there is no `segments` table to alter. Their SQL below is a design proposal, so don't query them. Today `node` holds OCR boxes and `doc_segment` links indexed text to segments. The `frame.encodedAt` column, its workflow and the Migration Strategy section are implemented.
 
 ### New Tables
 

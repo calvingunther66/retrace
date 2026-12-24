@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Shared
 import App
+import Search
 
 /// Lightweight struct for caching app info to disk
 private struct CachedAppInfo: Codable {
@@ -256,6 +257,13 @@ public class SearchViewModel: ObservableObject {
     @Published public var isSearching = false
     @Published public var isLoadingMore = false
     @Published public var error: String?
+
+    // AI Granular Q&A (OpenRouter)
+    @Published public var isAIGenerating: Bool = false
+    @Published public var aiGeneratedAnswer: String? = nil
+    @Published public var aiCitations: [OpenRouterCitation] = []
+    @Published public var aiError: String? = nil
+    @Published public var showAIAnswerPanel: Bool = false
 
     // Filters
     @Published public var selectedAppFilters: Set<String>?  // nil = all apps, empty set also means all apps
@@ -536,6 +544,7 @@ public class SearchViewModel: ObservableObject {
         setupBindings()
         startMemoryReporting()
         prepareThumbnailDiskCache()
+        UIDiagnostics.shared.observe(self, name: "SearchViewModel")
     }
 
     init(coordinator: AppCoordinator, executeSearch: @escaping SearchExecutor) {
@@ -545,6 +554,7 @@ public class SearchViewModel: ObservableObject {
         setupBindings()
         startMemoryReporting()
         prepareThumbnailDiskCache()
+        UIDiagnostics.shared.observe(self, name: "SearchViewModel")
     }
 
     // MARK: - Setup
@@ -2566,11 +2576,444 @@ public class SearchViewModel: ObservableObject {
         clearSearchCache()
     }
 
+    // MARK: - OpenRouter AI Search
+
+    private var openRouterTask: Task<Void, Never>?
+
+    public func askOpenRouterAI(query: String? = nil, exportResult: Bool = false) {
+        let question = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        let startedAt = Date()
+
+        let provider = Self.configuredAnswerProvider()
+        let cloudKeyAvailable = OpenRouterCredentialsManager.hasAPIKey()
+        let localAvailable = OnDeviceLanguageModel.isAvailable
+        let cloudAllowed = provider != .onDevice && cloudKeyAvailable
+        let localAllowed = provider != .openrouter && localAvailable
+        guard cloudAllowed || localAllowed else {
+            aiError = provider == .onDevice
+                ? "Apple's on-device model is not available: \(OnDeviceLanguageModel.availabilityDescription())"
+                : "Please configure your OpenRouter API Key in Settings > AI & Models (Apple on-device fallback unavailable: \(OnDeviceLanguageModel.availabilityDescription()))"
+            showAIAnswerPanel = true
+            if exportResult {
+                AIAskResultExport.write(["status": "error", "question": question, "error": aiError ?? "", "startedAt": AIAskResultExport.iso(startedAt)])
+            }
+            return
+        }
+        if exportResult {
+            AIAskResultExport.write(["status": "running", "question": question, "startedAt": AIAskResultExport.iso(startedAt)])
+        }
+
+        openRouterTask?.cancel()
+        isAIGenerating = true
+        aiError = nil
+        aiGeneratedAnswer = ""
+        aiCitations = []
+        showAIAnswerPanel = true
+
+        let currentResults = Array((results?.results ?? []).prefix(30))
+        let initialContextFrames = Self.makeContextFrames(from: currentResults)
+
+        // `UserDefaults(suiteName:)` returns `nil` when the suite name equals the calling
+        // process's own bundle identifier — Retrace's bundle ID IS `settingsSuiteName`
+        // ("io.retrace.app"), so without this fallback every read below silently hit its
+        // hardcoded `??` default forever (confirmed empirically via lldb against the running
+        // app): searches always used Claude regardless of the Settings picker.
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        // Defensively reject the Settings UI's "custom" picker sentinel (and empty strings) —
+        // it must never be sent to OpenRouter as a literal model slug. Mirrors the same guard in
+        // SemanticIndexer.readIndexingModel: a stale/corrupted default here would otherwise fail
+        // every single AI chat query with an opaque 400/404 until the user reopens Settings.
+        let storedModel = defaults.string(forKey: OpenRouterCredentialsManager.selectedModelDefaultsKey)
+        let selectedModel: String = {
+            guard let storedModel, !storedModel.isEmpty, storedModel != "custom" else {
+                return "anthropic/claude-3.5-sonnet"
+            }
+            return storedModel
+        }()
+        let maxFrames = defaults.integer(forKey: OpenRouterCredentialsManager.maxContextFramesDefaultsKey)
+        // `UserDefaults.double(forKey:)` returns 0.0 for an absent key (not nil), so `?? 0.2`
+        // only fires if `defaults` itself is nil — it can't distinguish "never set" from
+        // "explicitly set to 0". Read via `.object(forKey:)` so an unset key actually falls
+        // through to the 0.2 default instead of silently becoming deterministic (temp 0).
+        let temperature = (defaults.object(forKey: "openRouterTemperature") as? Double) ?? 0.2
+
+        let config = OpenRouterConfig(
+            isEnabled: true,
+            model: selectedModel,
+            maxContextFrames: maxFrames > 0 ? maxFrames : 25,
+            temperature: temperature >= 0 ? temperature : 0.2
+        )
+
+        openRouterTask = Task { [weak self] in
+            guard let self else { return }
+
+            // The dedicated 100 requests/day search budget only gates the cloud provider; the on-device model is free.
+            let searchRequestsToday = await self.coordinator.getSearchRequestsTodayCount()
+            let withinBudget = searchRequestsToday < SemanticIndexStatistics.defaultDailySearchBudget
+            let useCloud = cloudAllowed && withinBudget
+            guard useCloud || localAllowed else {
+                await MainActor.run {
+                    self.isAIGenerating = false
+                    self.aiError = "Daily AI search limit (\(SemanticIndexStatistics.defaultDailySearchBudget) requests/day) reached. Resets at UTC midnight."
+                    if exportResult {
+                        AIAskResultExport.write(["status": "error", "question": question, "error": self.aiError ?? "", "startedAt": AIAskResultExport.iso(startedAt)])
+                    }
+                }
+                return
+            }
+
+            // Preferred path: the model drives the search itself with tools (isolate app → search words → read).
+            // Cloud only (needs function calling); any failure falls through to the planner/retriever pipeline.
+            let agentOn = (UserDefaults.standard.object(forKey: "aiAgentSearchEnabled") as? Bool) ?? true
+            if useCloud, agentOn, let key = OpenRouterCredentialsManager.getAPIKey(), !key.isEmpty {
+                let apps = self.availableApps.map { AIQueryApp(name: $0.name, bundleID: $0.bundleID) }
+                let requestID = await self.coordinator.recordSearchRequest(frameIDs: [])
+                do {
+                    let result = try await self.coordinator.runAIAgent(
+                        question: question, apps: apps, apiKey: key, model: config.model,
+                        onStatus: { [weak self] status in
+                            Task { @MainActor in self?.aiGeneratedAnswer = status }
+                        }
+                    )
+                    guard !Task.isCancelled else { return }
+                    let citations = OpenRouterClient.extractCitations(from: result.answer, contextFrames: result.frames)
+                    if let requestID {
+                        await self.coordinator.updateSearchRequestOutcome(requestID: requestID, status: "success", httpStatus: 200, errorMessage: nil)
+                    }
+                    await self.coordinator.recordAIAnswerOutcome(outcome: "success", cited: citations.count, source: (exportResult ? "deeplink" : "ui") + ":agent")
+                    if exportResult {
+                        AIAskResultExport.write([
+                            "status": "done", "question": question, "model": config.model,
+                            "startedAt": AIAskResultExport.iso(startedAt), "finishedAt": AIAskResultExport.iso(Date()),
+                            "elapsedMs": Int(Date().timeIntervalSince(startedAt) * 1000),
+                            "plan": "agent: \(result.toolCalls) tool calls", "notes": result.trace, "evidence": [],
+                            "answer": result.answer, "citedFrameIDs": citations.map { $0.frameID }
+                        ])
+                    }
+                    await MainActor.run {
+                        self.aiGeneratedAnswer = result.answer
+                        self.aiCitations = citations
+                        self.isAIGenerating = false
+                    }
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    Log.warning("[SearchViewModel] AI agent failed, using retrieval pipeline: \(error.localizedDescription)", category: .search)
+                    if let requestID {
+                        await self.coordinator.updateSearchRequestOutcome(requestID: requestID, status: "failed", httpStatus: max(1, (error as NSError).code), errorMessage: error.localizedDescription)
+                    }
+                    await MainActor.run { self.aiGeneratedAnswer = "" }
+                }
+            }
+
+            let resolved = await self.resolveAIContext(initial: initialContextFrames, question: question, answerModel: config.model)
+            await self.runPlainStreamingAnswer(
+                question: question,
+                contextFrames: resolved.frames,
+                preamble: resolved.preamble,
+                evidencePack: resolved.pack,
+                model: config.model,
+                temperature: config.temperature,
+                useCloud: useCloud,
+                useOnDevice: localAllowed,
+                export: exportResult
+                    ? AskExportContext(question: question, startedAt: startedAt, model: config.model, plan: resolved.planSummary, notes: resolved.notes, evidence: resolved.evidenceLines)
+                    : nil
+            )
+        }
+    }
+
+    /// Maps search results into the context frames sent to the AI model.
+    private static func makeContextFrames(from results: [SearchResult]) -> [OpenRouterContextFrame] {
+        results.map { r in
+            OpenRouterContextFrame(
+                frameID: r.id.value,
+                timestamp: r.timestamp,
+                appName: r.metadata.appName ?? "Unknown",
+                windowTitle: r.metadata.windowName,
+                browserURL: r.metadata.browserURL,
+                extractedText: r.snippet.isEmpty ? r.matchedText : r.snippet
+            )
+        }
+    }
+
+    /// Everything the answer step needs from retrieval.
+    struct ResolvedAIContext {
+        var frames: [OpenRouterContextFrame]
+        var preamble: String?
+        var planSummary: String?
+        var notes: [String] = []
+        var evidenceLines: [String] = []
+        var pack: AIEvidencePack? = nil
+    }
+
+    struct AskExportContext: Sendable {
+        let question: String
+        let startedAt: Date
+        let model: String
+        let plan: String?
+        let notes: [String]
+        let evidence: [String]
+    }
+
+    /// Primary context builder: plan the question (scope / facets / recency), retrieve passage-level evidence,
+    /// and fall back to the older cognitive / OR-search paths only when that finds nothing.
+    private func resolveAIContext(initial: [OpenRouterContextFrame], question: String, answerModel: String) async -> ResolvedAIContext {
+        let apps = availableApps.map { AIQueryApp(name: $0.name, bundleID: $0.bundleID) }
+        var pack = await coordinator.retrieveAIEvidence(question: question, apps: apps)
+
+        // Deep search: if any part of the question matched weakly, let the model suggest better on-screen wording.
+        let deepSearchOn = (UserDefaults.standard.object(forKey: "aiDeepSearchEnabled") as? Bool) ?? true
+        if deepSearchOn, !pack.weakFacets.isEmpty {
+            await MainActor.run { [weak self] in self?.aiGeneratedAnswer = "Searching deeper…" }
+            pack = await coordinator.refineAIEvidence(pack: pack, apps: apps, answerModel: answerModel)
+            await MainActor.run { [weak self] in self?.aiGeneratedAnswer = "" }
+        }
+        if !pack.isEmpty {
+            let df = DateFormatter()
+            df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            Log.info("[SearchViewModel] AI evidence planner: \(pack.plan.summary) → \(pack.evidence.count) frames in \(Int(pack.timingsMs["total"] ?? 0))ms", category: .search)
+            return ResolvedAIContext(
+                frames: pack.contextFrames(),
+                preamble: pack.promptPreamble(),
+                planSummary: pack.plan.summary,
+                notes: pack.notes,
+                evidenceLines: pack.evidence.map { "#\($0.frameID) \(df.string(from: $0.timestamp)) \($0.appName) coverage=\(String(format: "%.2f", $0.coverage))" },
+                pack: pack
+            )
+        }
+        Log.info("[SearchViewModel] AI evidence planner found nothing (\(pack.plan.summary)); using legacy context paths", category: .search)
+        let legacy = await resolveContextFrames(initial: initial, question: question)
+        return ResolvedAIContext(frames: legacy, preamble: nil, planSummary: pack.plan.summary + " (legacy fallback)", notes: pack.notes)
+    }
+
+    /// `askOpenRouterAI`'s `initialContextFrames` come from whatever's currently in the search
+    /// box/timeline, which uses a strict AND-of-every-term FTS match — great for a deliberate
+    /// keyword search, but a full natural-language question ("when was my 5 hour window going to
+    /// reset?") almost never matches verbatim in any single frame's OCR text, so that's usually
+    /// empty when the user types a question straight into "Ask AI" rather than searching first.
+    /// Falls back to a looser OR-based match on the raw question so the AI still gets *something*
+    /// instead of unconditionally reporting "no matching records found."
+    private func resolveContextFrames(
+        initial: [OpenRouterContextFrame],
+        question: String
+    ) async -> [OpenRouterContextFrame] {
+        // Priority 1: Multi-hop associative retrieval via Cognitive Memory System (CMS)
+        if let cognitiveContext = try? await coordinator.planAndRetrieveCognitiveContext(
+            question: question,
+            limit: 30
+        ), !cognitiveContext.frames.isEmpty {
+            Log.info("[SearchViewModel] Using \(cognitiveContext.frames.count) cognitive storyboard frames across \(cognitiveContext.episodes.count) episodes for AI context", category: .search)
+            return cognitiveContext.frames.map { f in
+                OpenRouterContextFrame(
+                    frameID: f.frameID,
+                    timestamp: f.timestamp,
+                    appName: f.appName,
+                    windowTitle: f.windowTitle,
+                    browserURL: f.browserURL,
+                    extractedText: f.summaryText
+                )
+            }
+        }
+
+        guard initial.isEmpty else { return initial }
+
+        // A loosely-OR'd term match alone isn't enough: for a question like "when I last had the
+        // Claude desktop app open...", generic OR terms ("window", "hour", "usage") are common
+        // enough in ordinary OCR text (menu chrome, timestamps, system stats) to outrank the one
+        // term that actually matters. When the question names an app the user has actually
+        // captured, scope the fallback search to that app specifically — a far stronger signal
+        // than keyword overlap for "when was X open" questions.
+        let appFilter = detectAppBundleID(in: question)
+        if let appFilter {
+            if let scoped = try? await coordinator.searchForAIContext(
+                question: question,
+                filters: SearchFilters(appBundleIDs: [appFilter]),
+                limit: 30
+            ), !scoped.results.isEmpty {
+                Log.info("[SearchViewModel] No exact-match frames for AI context; using \(scoped.results.count) frames scoped to app '\(appFilter)'", category: .search)
+                return Self.makeContextFrames(from: scoped.results)
+            }
+            // Named app has no captured frames matching the question's other terms — fall
+            // through to the unscoped OR search rather than reporting nothing at all.
+        }
+
+        guard let fallback = try? await coordinator.searchForAIContext(question: question, limit: 30),
+              !fallback.results.isEmpty else {
+            return initial
+        }
+        Log.info("[SearchViewModel] No exact-match frames for AI context; using \(fallback.results.count) loosely-matched frames instead", category: .search)
+        return Self.makeContextFrames(from: fallback.results)
+    }
+
+    /// Looks for a captured app's name as a substring of the raw question (e.g. "Claude" in
+    /// "the Claude desktop app"). Requires >= 4 characters to avoid short/generic app names
+    /// (like a hypothetical "Do" or "Go") producing false-positive matches on ordinary words.
+    /// Prefers the longest matching name so a more specific app wins over a shorter one whose
+    /// name happens to also be a substring of it.
+    private func detectAppBundleID(in question: String) -> String? {
+        let lowered = question.lowercased()
+        return availableApps
+            .filter { $0.name.count >= 4 && lowered.contains($0.name.lowercased()) }
+            .max(by: { $0.name.count < $1.name.count })?
+            .bundleID
+    }
+
+    enum AnswerProvider: String { case auto, onDevice, openrouter }
+
+    /// `defaults write io.retrace.app aiAnswerProvider auto|onDevice|openrouter` (default: auto = cloud first,
+    /// Apple on-device as the fallback).
+    static func configuredAnswerProvider() -> AnswerProvider {
+        AnswerProvider(rawValue: UserDefaults.standard.string(forKey: "aiAnswerProvider") ?? "auto") ?? .auto
+    }
+
+    /// The streaming AI-answer path used by `askOpenRouterAI`.
+    /// Tries providers in order — OpenRouter (when allowed), then Apple's on-device model — so a rate-limited or
+    /// offline cloud model degrades to a local answer instead of an error.
+    private func runPlainStreamingAnswer(
+        question: String,
+        contextFrames: [OpenRouterContextFrame],
+        preamble: String? = nil,
+        evidencePack: AIEvidencePack? = nil,
+        model: String,
+        temperature: Double,
+        useCloud: Bool = true,
+        useOnDevice: Bool = false,
+        export: AskExportContext? = nil
+    ) async {
+        enum Attempt { case cloud, onDevice }
+        let attempts: [Attempt] = (useCloud ? [.cloud] : []) + (useOnDevice ? [.onDevice] : [])
+
+        func exportState(status: String, answer: String?, citations: [OpenRouterCitation], error: String?, provider: String) {
+            guard let export else { return }
+            var payload: [String: Any] = [
+                "status": status,
+                "question": export.question,
+                "model": provider,
+                "startedAt": AIAskResultExport.iso(export.startedAt),
+                "finishedAt": AIAskResultExport.iso(Date()),
+                "elapsedMs": Int(Date().timeIntervalSince(export.startedAt) * 1000),
+                "plan": export.plan ?? "",
+                "notes": export.notes,
+                "evidence": export.evidence,
+                "answer": answer ?? "",
+                "citedFrameIDs": citations.map { $0.frameID }
+            ]
+            if let error { payload["error"] = error }
+            AIAskResultExport.write(payload)
+        }
+
+        var lastError: Error?
+        var cloudFailure: String?
+        for attempt in attempts {
+            var requestID: Int64?
+            let providerLabel: String
+            let stream: AsyncThrowingStream<String, Error>
+            var framesSent = contextFrames
+            switch attempt {
+            case .cloud:
+                providerLabel = model
+                requestID = await coordinator.recordSearchRequest(frameIDs: contextFrames.map(\.frameID))
+                stream = OpenRouterClient().streamAnswerQuery(
+                    query: question, contextFrames: contextFrames,
+                    apiKey: OpenRouterCredentialsManager.getAPIKey() ?? "", model: model,
+                    temperature: temperature, preamble: preamble
+                )
+            case .onDevice:
+                providerLabel = OnDeviceLanguageModel.displayName
+                let ctx = await OnDeviceLanguageModel.contextTokens()
+                let fitted = OnDeviceLanguageModel.fit(query: question, frames: contextFrames, preamble: preamble, contextTokens: ctx)
+                framesSent = Array(contextFrames.prefix(fitted.framesUsed))
+                stream = OnDeviceLanguageModel.stream(system: OnDeviceLanguageModel.systemPrompt, user: fitted.prompt)
+            }
+
+            // Honest labelling when the fallback answers: small local models can mis-bind numbers to labels.
+            let prefix: String = {
+                guard attempt == .onDevice, let cloudFailure else { return "" }
+                return "_Cloud model unavailable (\(cloudFailure)). Answered by Apple's on-device model — double-check any numbers against the cited frames._\n\n"
+            }()
+
+            do {
+                var accumulated = ""
+                for try await token in stream {
+                    guard !Task.isCancelled else { break }
+                    accumulated += token
+                    let shown = prefix + accumulated
+                    await MainActor.run { [weak self] in self?.aiGeneratedAnswer = shown }
+                }
+                let finalText = prefix + accumulated
+                let citations = OpenRouterClient.extractCitations(from: accumulated, contextFrames: framesSent)
+                if let requestID {
+                    await coordinator.updateSearchRequestOutcome(requestID: requestID, status: "success", httpStatus: 200, errorMessage: nil)
+                }
+                exportState(status: "done", answer: finalText, citations: citations, error: nil, provider: providerLabel)
+                if let evidencePack {
+                    await coordinator.learnFromAIAnswer(pack: evidencePack, citedFrameIDs: Set(citations.map(\.frameID)))
+                }
+                await coordinator.recordAIAnswerOutcome(
+                    outcome: contextFrames.isEmpty ? "no_evidence" : "success",
+                    cited: citations.count,
+                    source: (export == nil ? "ui" : "deeplink") + (attempt == .onDevice ? ":on_device" : ":cloud")
+                )
+                await MainActor.run { [weak self] in
+                    self?.isAIGenerating = false
+                    self?.aiCitations = citations
+                }
+                return
+            } catch {
+                if let requestID {
+                    let httpCode = (error as NSError).code
+                    await coordinator.updateSearchRequestOutcome(requestID: requestID, status: "failed", httpStatus: httpCode > 0 ? httpCode : 500, errorMessage: error.localizedDescription)
+                }
+                // A cancelled task must not touch shared state (see git history: stale "cancelled" banners).
+                guard !Task.isCancelled else { return }
+                lastError = error
+                if attempt == .cloud {
+                    cloudFailure = String(error.localizedDescription.prefix(80))
+                    await MainActor.run { [weak self] in self?.aiGeneratedAnswer = "" }
+                }
+            }
+        }
+
+        let message = lastError?.localizedDescription ?? "No AI provider is available."
+        exportState(status: "error", answer: nil, citations: [], error: message, provider: "none")
+        await coordinator.recordAIAnswerOutcome(outcome: "failed", cited: 0, source: export == nil ? "ui" : "deeplink")
+        await MainActor.run { [weak self] in
+            self?.isAIGenerating = false
+            self?.aiError = message
+        }
+    }
+
+    /// Resolves a cited frame that is not among the current results into something the timeline can open.
+    func resultForCitation(_ citation: OpenRouterCitation) async -> SearchResult? {
+        await coordinator.searchResult(forFrameID: citation.frameID, snippet: citation.snippet)
+    }
+
+    public func clearAIAnswer() {
+        openRouterTask?.cancel()
+        openRouterTask = nil
+        isAIGenerating = false
+        aiGeneratedAnswer = nil
+        aiCitations = []
+        aiError = nil
+        showAIAnswerPanel = false
+    }
+
     // MARK: - Cleanup
 
     /// Cancel any in-flight search and load-more tasks
     /// Call this when the search overlay is dismissed to prevent blocking
     public func cancelSearch() {
+        openRouterTask?.cancel()
+        openRouterTask = nil
+        // Cancelling the task above does NOT clear `isAIGenerating` — by design, a cancelled
+        // `openRouterTask` skips touching shared state entirely so it can't race a subsequent
+        // task's fresh state (see askOpenRouterAI's completion-handler comments). Since dismissal
+        // via cancelSearch has no following task to eventually clear the flag, this is the one
+        // place responsible for it — without this the "Synthesizing..." spinner would keep
+        // running until the user issued a new query or explicitly closed the AI panel.
+        isAIGenerating = false
         currentSearchTask?.cancel()
         currentSearchTask = nil
         currentLoadMoreTask?.cancel()

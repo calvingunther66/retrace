@@ -33,12 +33,12 @@ extension SettingsView {
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.025))
+            RoundedRectangle(cornerRadius: .radiusMd, style: .continuous)
+                .fill(Color.retraceSurfaceSunken)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
+            RoundedRectangle(cornerRadius: .radiusMd, style: .continuous)
+                .stroke(Color.retraceBorder, lineWidth: 1)
         )
     }
 
@@ -46,22 +46,21 @@ extension SettingsView {
     var phraseLevelRedactionCard: some View {
         ModernSettingsCard(title: "Phrase Level Redaction", icon: "text.viewfinder") {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Redact matching OCR text with reversible scrambling from manual keywords.")
-                    .font(.retraceCaption)
-                    .foregroundColor(.retraceSecondary)
+                Text("Hide matching text from search and the timeline. The text itself is encrypted with your master key; the matching area of the recording is only obfuscated by a reversible scramble (not encryption), so it deters casual viewing but is not a security boundary.")
+                    .font(.retraceMeta)
+                    .foregroundColor(.retraceMuted)
 
                 redactionSettingsSubcard {
                     ModernToggleRow(
                         title: "Redact on Keyword",
                         subtitle: hasMasterKeyInKeychain
-                            ? "Scramble matching OCR text using the master key stored in Keychain"
+                            ? "Hide matching text and obfuscate its pixels; the original text is encrypted with the master key stored in Keychain"
                             : "Requires creating a master key in Keychain before this feature can turn on",
                         isOn: phraseLevelRedactionBinding
                     )
 
                     if phraseLevelRedactionEnabled {
-                        Divider()
-                            .background(Color.white.opacity(0.08))
+                        Divider().overlay(Color.retraceBorder)
 
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Keywords and phrases")
@@ -72,15 +71,16 @@ extension SettingsView {
                                 TextField("Type a phrase and press Return", text: $phraseLevelRedactionInput)
                                     .textFieldStyle(.plain)
                                     .font(.retraceCallout)
+                                    .foregroundColor(.retraceInk)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 9)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .fill(Color.white.opacity(0.05))
+                                        RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
+                                            .fill(Color.retraceSurface)
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                                        RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
+                                            .stroke(Color.retraceBorderStrong, lineWidth: 1)
                                     )
                                     .onSubmit {
                                         addPhraseLevelRedactionPhrase()
@@ -89,16 +89,15 @@ extension SettingsView {
                                 Button("Add") {
                                     addPhraseLevelRedactionPhrase()
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                .buttonStyle(RetraceButtonStyle(.primary, size: .sm))
                                 .disabled(phraseLevelRedactionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
 
                         if phraseLevelRedactionPhrases.isEmpty {
                             Text("No keywords configured yet.")
-                                .font(.retraceCaption)
-                                .foregroundColor(.retraceSecondary.opacity(0.8))
+                                .font(.retraceMeta)
+                                .foregroundColor(.retraceInk2)
                         } else {
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 170), spacing: 8)],
@@ -118,28 +117,48 @@ extension SettingsView {
                                         Button {
                                             removePhraseLevelRedactionPhrase(phrase)
                                         } label: {
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 10, weight: .bold))
-                                                .foregroundColor(.white.opacity(0.75))
+                                            RetraceSymbol("xmark", size: 10, weight: .bold)
+                                                .foregroundColor(.retraceInk2)
                                         }
                                         .buttonStyle(.plain)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
                                     .background(
-                                        Capsule()
-                                            .fill(Color.white.opacity(0.08))
+                                        Capsule(style: .continuous)
+                                            .fill(Color.retraceSurface)
                                     )
                                     .overlay(
-                                        Capsule()
-                                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                                        Capsule(style: .continuous)
+                                            .stroke(Color.retraceBorder, lineWidth: 1)
                                     )
                                 }
                             }
                         }
                     }
                 }
+
+                redactionSettingsSubcard {
+                    SecretScrubberToggleRow(hasMasterKey: hasMasterKeyInKeychain) { enabled in
+                        recordSecretScrubberToggleMetric(enabled: enabled)
+                    }
+                }
             }
+        }
+    }
+
+    func recordSecretScrubberToggleMetric(enabled: Bool) {
+        Task {
+            let payload: [String: Any] = [
+                "enabled": enabled,
+                "hasMasterKey": hasMasterKeyInKeychain,
+                "source": "settings"
+            ]
+            let metadata = Self.inPageURLMetricMetadata(payload)
+            try? await coordinatorWrapper.coordinator.recordMetricEvent(
+                metricType: .secretScrubberToggle,
+                metadata: metadata
+            )
         }
     }
 
@@ -210,7 +229,7 @@ extension SettingsView {
             if text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(placeholder)
                     .font(.retraceCaption)
-                    .foregroundColor(.white.opacity(0.32))
+                    .foregroundColor(.retraceMuted)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .allowsHitTesting(false)
@@ -218,18 +237,55 @@ extension SettingsView {
 
             TextEditor(text: text)
                 .font(.retraceCaption)
+                .foregroundColor(.retraceInk)
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
         }
         .frame(minHeight: 90)
         .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.04))
+            RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
+                .fill(Color.retraceSurface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+            RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
+                .stroke(Color.retraceBorderStrong, lineWidth: 1)
         )
+    }
+}
+
+/// Opt-in toggle for the pattern-based secret/card scrubber. Standalone view (own
+/// `@AppStorage`) because extensions on `SettingsView` cannot add stored properties.
+/// Off by default; the key is read by `FrameProcessingQueue` for each new capture.
+struct SecretScrubberToggleRow: View {
+    @AppStorage(
+        ReversibleOCRScrambler.secretScrubberEnabledDefaultsKey,
+        store: UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName)
+    ) private var isEnabled = false
+
+    let hasMasterKey: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        ModernToggleRow(
+            title: "Scrub secrets and card numbers",
+            subtitle: subtitle,
+            isOn: Binding(
+                get: { isEnabled },
+                set: { newValue in
+                    guard newValue != isEnabled else { return }
+                    isEnabled = newValue
+                    onChange(newValue)
+                }
+            )
+        )
+    }
+
+    private var subtitle: String {
+        let behavior = "Replaces API keys, tokens, private keys, credentialed URLs and card numbers in searchable text with [REDACTED:type] placeholders. Pattern-based: it can miss secrets and occasionally flag harmless text. Applies to new captures only."
+        if hasMasterKey {
+            return behavior + " Matching lines are also scrambled in the recording, and you can reveal them with your master key."
+        }
+        return behavior + " Without a master key the originals are not kept, so they cannot be revealed later."
     }
 }

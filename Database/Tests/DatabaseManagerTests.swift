@@ -2051,6 +2051,61 @@ final class DatabaseManagerTests: XCTestCase {
         XCTAssertEqual(retrieved?.metadata.captureTrigger, .mouse)
     }
 
+    func testGetFramesByIDsMatchesSingleLookupAndSkipsMissingIDs() async throws {
+        let timestamp = Date()
+        let videoID = try await database.insertVideoSegment(VideoSegment(
+            id: VideoSegmentID(value: 0),
+            startTime: timestamp,
+            endTime: timestamp.addingTimeInterval(120),
+            frameCount: 3,
+            fileSizeBytes: 1024,
+            relativePath: "segments/batch-lookup.mp4",
+            width: 1920,
+            height: 1080,
+            source: .native
+        ))
+        let appSegmentID = try await database.insertSegment(
+            bundleID: "com.apple.Safari",
+            startDate: timestamp,
+            endDate: timestamp.addingTimeInterval(120),
+            windowName: "Batch Lookup",
+            browserUrl: nil,
+            type: 0
+        )
+
+        var insertedIDs: [FrameID] = []
+        for index in 0..<3 {
+            let frame = FrameReference(
+                id: FrameID(value: 0),
+                timestamp: timestamp.addingTimeInterval(Double(index) * 2),
+                segmentID: AppSegmentID(value: appSegmentID),
+                videoID: VideoSegmentID(value: videoID),
+                frameIndexInSegment: index,
+                metadata: .empty,
+                source: .native
+            )
+            insertedIDs.append(FrameID(value: try await database.insertFrame(frame)))
+        }
+
+        let missingID = FrameID(value: (insertedIDs.map(\.value).max() ?? 0) + 10_000)
+        // Duplicates and a non-existent ID must both be tolerated.
+        let requested = insertedIDs + [insertedIDs[0], missingID]
+        let batched = try await database.getFrames(ids: requested)
+
+        XCTAssertEqual(Set(batched.keys), Set(insertedIDs))
+        XCTAssertNil(batched[missingID])
+        for id in insertedIDs {
+            let single = try await database.getFrame(id: id)
+            XCTAssertEqual(batched[id]?.segmentID, single?.segmentID)
+            XCTAssertEqual(batched[id]?.videoID, single?.videoID)
+            XCTAssertEqual(batched[id]?.frameIndexInSegment, single?.frameIndexInSegment)
+            XCTAssertEqual(batched[id]?.metadata.windowName, "Batch Lookup")
+        }
+
+        let empty = try await database.getFrames(ids: [])
+        XCTAssertTrue(empty.isEmpty)
+    }
+
     func testInsertFrameLeavesEncodedAtNull() async throws {
         let timestamp = Date()
         let videoSegment = VideoSegment(
@@ -3773,6 +3828,90 @@ final class DatabaseManagerTests: XCTestCase {
 
         let crashedFrames = try await database.getCrashedProcessingFrameIDs()
         XCTAssertTrue(crashedFrames.contains(frameID))
+    }
+
+    func testGetFailedFrameIDsReturnsFailedFramesOldestFirstExcludingPendingDeletion() async throws {
+        let failedStatus = 3
+        let completedStatus = 2
+
+        let firstFailed = try await insertTestFrame(browserURL: nil).value
+        let secondFailed = try await insertTestFrame(browserURL: nil).value
+        let pendingDeletion = try await insertTestFrame(browserURL: nil).value
+        let completedFrame = try await insertTestFrame(browserURL: nil).value
+
+        try await database.updateFrameProcessingStatus(frameID: firstFailed, status: failedStatus)
+        try await database.updateFrameProcessingStatus(frameID: secondFailed, status: failedStatus)
+        try await database.updateFrameProcessingStatus(frameID: pendingDeletion, status: failedStatus)
+        try await executeRawSQL("UPDATE frame SET rewritePurpose = 'deletion' WHERE id = \(pendingDeletion);")
+        try await database.updateFrameProcessingStatus(frameID: completedFrame, status: completedStatus)
+
+        let failedFrameIDs = try await database.getFailedFrameIDs(limit: 10)
+
+        XCTAssertEqual(failedFrameIDs, [firstFailed, secondFailed])
+    }
+
+    func testGetFailedFrameIDsRespectsLimit() async throws {
+        let failedStatus = 3
+        let firstFailed = try await insertTestFrame(browserURL: nil).value
+        _ = try await insertTestFrame(browserURL: nil).value
+        try await database.updateFrameProcessingStatus(frameID: firstFailed, status: failedStatus)
+
+        let secondFrameID = try await insertTestFrame(browserURL: nil).value
+        try await database.updateFrameProcessingStatus(frameID: secondFrameID, status: failedStatus)
+
+        let limited = try await database.getFailedFrameIDs(limit: 1)
+
+        XCTAssertEqual(limited, [firstFailed])
+    }
+
+    /// Regression coverage for the rotating-cursor fix to the failed-frame backlog
+    /// top-up starvation issue: `afterFrameID` must exclude ids at or below the
+    /// cursor so a caller that advances it after each batch actually rotates through
+    /// the whole `.failed` population instead of always re-selecting the lowest ids.
+    func testGetFailedFrameIDsSkipsFramesAtOrBelowCursor() async throws {
+        let failedStatus = 3
+        let first = try await insertTestFrame(browserURL: nil).value
+        let second = try await insertTestFrame(browserURL: nil).value
+        let third = try await insertTestFrame(browserURL: nil).value
+        try await database.updateFrameProcessingStatus(frameID: first, status: failedStatus)
+        try await database.updateFrameProcessingStatus(frameID: second, status: failedStatus)
+        try await database.updateFrameProcessingStatus(frameID: third, status: failedStatus)
+
+        let afterFirst = try await database.getFailedFrameIDs(limit: 10, afterFrameID: first)
+        XCTAssertEqual(afterFirst, [second, third])
+
+        let afterSecond = try await database.getFailedFrameIDs(limit: 10, afterFrameID: second)
+        XCTAssertEqual(afterSecond, [third])
+
+        // Cursor at the highest failed id returns nothing - this is exactly what
+        // triggers the caller's wraparound back to `afterFrameID: 0`.
+        let afterThird = try await database.getFailedFrameIDs(limit: 10, afterFrameID: third)
+        XCTAssertTrue(afterThird.isEmpty)
+    }
+
+    /// Regression coverage for making `dropOldestQueuedFrames` priority-aware
+    /// (finding: it previously evicted by `enqueuedAt` alone, so a newer but
+    /// lower-priority row like a backlog/orphan-recovery re-enqueue could outlive an
+    /// older, higher-priority live-capture row). Eviction must match
+    /// `dequeueFrameForProcessing`'s own `priority DESC, enqueuedAt ASC` precedent by
+    /// evicting the lowest-priority row first regardless of age.
+    func testDropOldestQueuedFramesEvictsLowerPriorityBeforeOlderHigherPriority() async throws {
+        let highPriorityOldFrame = try await insertTestFrame(browserURL: nil).value
+        try await database.updateFrameProcessingStatus(frameID: highPriorityOldFrame, status: 0)
+        try await database.enqueueFrameForProcessing(frameID: highPriorityOldFrame, priority: 0)
+
+        // Distinct enqueuedAt so the two rows are unambiguously ordered by age.
+        try await Task.sleep(for: .milliseconds(5), clock: .continuous)
+
+        let lowPriorityNewFrame = try await insertTestFrame(browserURL: nil).value
+        try await database.updateFrameProcessingStatus(frameID: lowPriorityNewFrame, status: 0)
+        try await database.enqueueFrameForProcessing(frameID: lowPriorityNewFrame, priority: -5)
+
+        let dropped = try await database.dropOldestQueuedFrames(maxDepth: 1)
+        XCTAssertEqual(dropped, 1)
+
+        let remaining = try await database.dequeueFrameForProcessing()
+        XCTAssertEqual(remaining?.frameID, highPriorityOldFrame)
     }
 
     // MARK: - Helpers

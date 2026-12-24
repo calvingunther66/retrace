@@ -37,6 +37,7 @@ public actor ServiceContainer {
     /// false) -- inert unless a developer explicitly turns it on.
     public let archiveManager: ArchiveManager
     public let archiveRecall: ArchiveRecall
+    public let semanticIndexer: SemanticIndexer
     public var dataAdapter: DataAdapter?
     public var processingQueue: FrameProcessingQueue?
 
@@ -126,10 +127,15 @@ public actor ServiceContainer {
         //     config: audioProcessingConfig
         // )
 
-        // FTS-only search manager
+        // Cognitive Memory-enabled search manager (FTS5 + Dense Vector + Knowledge Mesh)
+        let vectorEngine = AcceleratedVectorEngine(database: database)
+        let entityMesh = EntityMeshManager(database: database)
+        let cognitiveSessionizer = CognitiveSessionizer(database: database)
         self.search = SearchManager(
             database: database,
-            ftsEngine: ftsEngine
+            ftsEngine: ftsEngine,
+            vectorEngine: vectorEngine,
+            entityMesh: entityMesh
         )
 
         // Migration depends on database and processing
@@ -156,6 +162,14 @@ public actor ServiceContainer {
             config: .default
         )
         self.archiveRecall = ArchiveRecall(database: database, config: .default)
+        // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
+        self.semanticIndexer = SemanticIndexer(
+            database: database,
+            storage: storage,
+            entityMesh: entityMesh,
+            cognitiveSessionizer: cognitiveSessionizer,
+            vectorEngine: vectorEngine
+        )
 
         Log.info("ServiceContainer created", category: .app)
     }
@@ -217,6 +231,9 @@ public actor ServiceContainer {
             database: database,
             ftsEngine: ftsEngine
         )
+        let vectorEngine = AcceleratedVectorEngine(database: database)
+        let entityMesh = EntityMeshManager(database: database)
+        let cognitiveSessionizer = CognitiveSessionizer(database: database)
 
         self.migration = MigrationManager(
             database: database,
@@ -241,6 +258,14 @@ public actor ServiceContainer {
             config: .default
         )
         self.archiveRecall = ArchiveRecall(database: database, config: .default)
+        // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
+        self.semanticIndexer = SemanticIndexer(
+            database: database,
+            storage: storage,
+            entityMesh: entityMesh,
+            cognitiveSessionizer: cognitiveSessionizer,
+            vectorEngine: vectorEngine
+        )
 
         Log.info("ServiceContainer created (in-memory mode)", category: .app)
     }
@@ -259,14 +284,17 @@ public actor ServiceContainer {
         // 1. Initialize database first (creates schema)
         try await database.initialize()
         Log.info("✓ Database initialized", category: .app)
+        LaunchTrace.mark("services.database")
 
         // 2. Initialize FTS engine (shares same database)
         try await ftsEngine.initialize()
         Log.info("✓ FTS engine initialized", category: .app)
+        LaunchTrace.mark("services.fts")
 
         // 3. Initialize storage (creates directories, loads encryption key)
         try await storage.initialize(config: storageConfig)
-        if let walIssue = await storage.currentWALAvailabilityIssue() {
+        let startupWALIssue = await storage.currentWALAvailabilityIssue()
+        if let walIssue = startupWALIssue {
             Log.error(
                 "⚠️ Storage initialized in degraded mode - startup WAL initialization failed at \(walIssue.walRootPath): \(walIssue.reason)",
                 category: .app
@@ -274,6 +302,8 @@ public actor ServiceContainer {
         } else {
             Log.info("✓ Storage initialized", category: .app)
         }
+
+        LaunchTrace.mark("services.storage")
 
         // DIAGNOSTIC: Log critical paths for troubleshooting database/storage mismatches
         Log.info("=== Storage Configuration ===", category: .app)
@@ -292,10 +322,18 @@ public actor ServiceContainer {
         }
         Log.info("Chunks folder exists: \(fm.fileExists(atPath: chunksPath))", category: .app)
 
-        // SAFETY: If database exists but chunks folder is missing, clear processing queue
-        // This prevents infinite retry loops from orphaned frame records
-        if let dbPath, fm.fileExists(atPath: dbPath), !fm.fileExists(atPath: chunksPath) {
-            Log.error("⚠️ CRITICAL: Database exists but chunks folder missing!", category: .app)
+        // SAFETY: If database exists but its video sources are unavailable (chunks folder
+        // missing) or WAL writes are down (degraded mode), clear the processing queue.
+        // Stale rows would otherwise send workers into endless deferral/retry churn on
+        // frames whose sources can never become readable. This only deletes queue rows;
+        // frame statuses stay pending, so a later healthy startup still re-discovers them.
+        if let dbPath, fm.fileExists(atPath: dbPath), (!fm.fileExists(atPath: chunksPath) || startupWALIssue != nil) {
+            if !fm.fileExists(atPath: chunksPath) {
+                Log.error("⚠️ CRITICAL: Database exists but chunks folder missing!", category: .app)
+            }
+            if startupWALIssue != nil {
+                Log.error("⚠️ CRITICAL: Storage in degraded WAL mode at startup - queued frames are unprocessable!", category: .app)
+            }
             Log.warning("Clearing processing queue to prevent failures...", category: .app)
 
             // Clear processing queue - frames can't be processed without video files
@@ -305,10 +343,12 @@ public actor ServiceContainer {
             Log.info("✓ Cleared processing queue (frames have no video files)", category: .app)
         }
         Log.info("============================", category: .app)
+        LaunchTrace.mark("services.startupQueueSafetyCheck")
 
         // 4. Initialize processing (sets config)
         try await processing.initialize(config: processingConfig)
         Log.info("✓ Processing initialized", category: .app)
+        LaunchTrace.mark("services.processing")
 
         // ⚠️ RELEASE 2 ONLY - Audio processing initialization commented out
         // // 5. Initialize audio processing (loads whisper.cpp model and connects to database)
@@ -327,6 +367,7 @@ public actor ServiceContainer {
         // 6. Initialize search manager
         try await search.initialize(config: searchConfig)
         Log.info("✓ Search initialized", category: .app)
+        LaunchTrace.mark("services.search")
 
         // 7. Initialize processing queue (workers started after full initialization)
         let queue = FrameProcessingQueue(
@@ -375,10 +416,15 @@ public actor ServiceContainer {
         try await adapter.initialize()
         self.dataAdapter = adapter
         Log.info("✓ DataAdapter initialized", category: .app)
+        LaunchTrace.mark("services.dataAdapter")
 
         // 10. Start retention manager (runs periodic cleanup based on user settings)
         await retentionManager.start()
         Log.info("✓ Retention manager started", category: .app)
+        LaunchTrace.mark("services.retention")
+
+        // 10b. AI visual semantic indexing is retired (unreliable provider, rate caps, never read by Ask AI):
+        // the indexer is intentionally not started. Existing descriptions stay in the database.
 
         // 11. Start archive manager (no-op unless archiveEnabled is set -- see ArchiveConfig.default)
         await archiveManager.start()
@@ -393,6 +439,7 @@ public actor ServiceContainer {
         // Safe to run anytime since all DB operations go through DatabaseManager actor
         await queue.startWorkers()
         Log.info("✓ Processing queue workers started (\(ProcessingQueueConfig.default.workerCount) workers)", category: .app)
+        LaunchTrace.mark("services.queueWorkers")
     }
 
     /// Register Rewind data source if user has opted in
@@ -704,6 +751,9 @@ public actor ServiceContainer {
         // Stop archive manager
         await archiveManager.stop()
         Log.info("✓ Archive manager stopped", category: .app)
+        // Stop semantic indexer
+        await semanticIndexer.stop()
+        Log.info("✓ Semantic indexer stopped", category: .app)
 
         // Shutdown DataAdapter (disconnects all sources)
         await dataAdapter?.shutdown()
@@ -821,6 +871,7 @@ extension CaptureConfig {
         // Capture on window change - instantly capture when switching apps/windows
         let captureOnWindowChange = defaults.object(forKey: "captureOnWindowChange") as? Bool ?? true
         let captureOnMouseClick = defaults.object(forKey: "captureOnMouseClick") as? Bool ?? false
+        let inputEventLoggingEnabled = defaults.object(forKey: "inputEventLoggingEnabled") as? Bool ?? false
 
         return CaptureConfig(
             captureIntervalSeconds: captureIntervalSeconds,
@@ -834,7 +885,8 @@ extension CaptureConfig {
             redactWindowTitlePatterns: redactWindowTitlePatterns,
             redactBrowserURLPatterns: redactBrowserURLPatterns,
             captureOnWindowChange: captureOnWindowChange,
-            captureOnMouseClick: captureOnMouseClick
+            captureOnMouseClick: captureOnMouseClick,
+            inputEventLoggingEnabled: inputEventLoggingEnabled
         )
     }
 

@@ -254,8 +254,14 @@ extension SettingsView {
         let task = Task.detached(priority: .userInitiated) {
             let startUptime = inPageURLVerificationNow()
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = lines.flatMap { ["-e", $0] }
+            if let helperURL = AppPaths.appleScriptHelperExecutableURL() {
+                process.executableURL = helperURL
+                process.arguments = [lines.joined(separator: "\n")]
+            } else {
+                Log.warning("\(logPrefix) Bundled AppleScript helper not found, falling back to /usr/bin/osascript (will show a Dock icon flash)", category: .ui)
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = lines.flatMap { ["-e", $0] }
+            }
 
             let outputPipe = Pipe()
             let errorPipe = Pipe()
@@ -300,8 +306,10 @@ extension SettingsView {
             let stderr = String(data: stderrData, encoding: .utf8) ?? ""
             let elapsedMs = (inPageURLVerificationNow() - startUptime) * 1000
 
+            // PRV-02: Do not log raw stdout which contains full URLs (tokens, query params).
+            // Log only boolean status and byte counts; stderrPreview is preserved for error diagnostics.
             Log.info(
-                "\(logPrefix) stage=osascript_finished attempt=\(attempt) scriptMode=\(scriptMode) elapsedMs=\(inPageURLFormatMilliseconds(elapsedMs)) exitCode=\(process.terminationStatus) didTimeOut=\(didTimeOut) stdoutBytes=\(stdoutData.count) stderrBytes=\(stderrData.count) stdoutPreview=\(inPageURLLogPreview(stdout)) stderrPreview=\(inPageURLLogPreview(stderr))",
+                "\(logPrefix) stage=osascript_finished attempt=\(attempt) scriptMode=\(scriptMode) elapsedMs=\(inPageURLFormatMilliseconds(elapsedMs)) exitCode=\(process.terminationStatus) didTimeOut=\(didTimeOut) stdoutBytes=\(stdoutData.count) stderrBytes=\(stderrData.count) hasStdout=\(!stdout.isEmpty) stderrPreview=\(inPageURLLogPreview(stderr))",
                 category: .ui
             )
 
@@ -326,7 +334,11 @@ extension SettingsView {
         process: Process,
         timeoutSeconds: TimeInterval
     ) async -> Bool {
-        final class ResumeState {
+        // @unchecked: every stored property is only ever touched inside `resumeOnce`, which
+        // takes `lock` before reading or writing `didResume` — safe to share across the
+        // termination-handler and timeout closures below, the compiler just can't see through
+        // the lock to verify it.
+        final class ResumeState: @unchecked Sendable {
             let lock = NSLock()
             var didResume = false
 

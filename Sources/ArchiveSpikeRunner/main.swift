@@ -41,7 +41,7 @@ func run() async throws {
 
     let database = DatabaseManager(databasePath: dbPath, storageRootPath: videoStorageRoot)
     try await database.initialize()
-    print("✓ Database initialized (migrations applied, including V20_ArchiveTier)")
+    print("✓ Database initialized (migrations applied, including V26_ArchiveTier)")
 
     let imageExtractor = HEVCStorageExtractor(storageRoot: videoStorageRoot)
     let config = ArchiveConfig(
