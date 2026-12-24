@@ -12,7 +12,7 @@ import CoreGraphics
 // SAFETY: this tool runs the real SearchManager / vector engine / reasoner, which run schema
 // migrations and can write the vector file + DB rows. It therefore REFUSES to open the live
 // store (~/Library/Application Support/Retrace) unless --allow-live is given. Point --db at a
-// snapshot copy:  sqlite3 <live.db> ".backup '<dir>/retrace.db'" && cp vectors.bin <dir>/
+// snapshot copy:  sqlite3 <live.db> ".backup '<dir>/retrace.db'" && cp vectors.bin vectors.journal <dir>/
 //
 // Nothing is sent off-machine except by `ask --send`, which needs OPENROUTER_API_KEY in the env.
 
@@ -95,17 +95,30 @@ struct Stack {
     let storageDir: String
 }
 
-func openStack(_ o: Options) async throws -> Stack {
+/// Validates `--db` (must exist, must not be the live store unless `--allow-live`) and resolves the storage dir.
+func resolveSnapshotPaths(_ o: Options) throws -> (dbPath: String, storageDir: String) {
     guard let dbPath = o.flags["db"] else { throw CLIError("--db <path to snapshot retrace.db> is required") }
     let live = AppPaths.defaultStorageRoot + "/retrace.db"
     if URL(fileURLWithPath: dbPath).resolvingSymlinksInPath().path == URL(fileURLWithPath: live).resolvingSymlinksInPath().path,
        !o.has("allow-live") {
         throw CLIError("refusing to open the live database; use a snapshot copy (or pass --allow-live if you really mean it)")
     }
+    // A typo'd --db would otherwise be silently created and migrated as an empty database.
+    guard FileManager.default.fileExists(atPath: NSString(string: dbPath).expandingTildeInPath) else {
+        throw CLIError("--db \(dbPath) does not exist (refusing to create an empty database)")
+    }
     let storageDir = o.flags["storage-dir"] ?? URL(fileURLWithPath: dbPath).deletingLastPathComponent().path
-    let db = DatabaseManager(databasePath: dbPath, storageRootPath: storageDir)
+    return (dbPath, storageDir)
+}
+
+func openStack(_ o: Options) async throws -> Stack {
+    let (dbPath, storageDir) = try resolveSnapshotPaths(o)
+    // The target is already a throw-away snapshot copy, so skip the pre-migration backup (it would only
+    // double the disk use) and the background integrity/checkpoint tasks of a long-running app.
+    let db = DatabaseManager(databasePath: dbPath, storageRootPath: storageDir, safety: .inert)
     try await db.initialize()
-    let fts = FTSManager(databasePath: dbPath)
+    // Search-only handle: read-only and never creates the file.
+    let fts = FTSManager(databasePath: dbPath, accessMode: .readOnly)
     try await fts.initialize()
     let vectors = AcceleratedVectorEngine(database: db, storageDirectory: URL(fileURLWithPath: storageDir, isDirectory: true))
     let mesh = EntityMeshManager(database: db)
@@ -457,22 +470,6 @@ func cmdAsk(_ o: Options) async throws {
     out(answer)
 }
 
-/// Validates `--db` (must exist, must not be the live store unless `--allow-live`) and resolves the storage dir.
-func resolveSnapshotPaths(_ o: Options) throws -> (dbPath: String, storageDir: String) {
-    guard let dbPath = o.flags["db"] else { throw CLIError("--db <path to snapshot retrace.db> is required") }
-    let live = AppPaths.defaultStorageRoot + "/retrace.db"
-    if URL(fileURLWithPath: dbPath).resolvingSymlinksInPath().path == URL(fileURLWithPath: live).resolvingSymlinksInPath().path,
-       !o.has("allow-live") {
-        throw CLIError("refusing to open the live database; use a snapshot copy (or pass --allow-live if you really mean it)")
-    }
-    // A typo'd --db would otherwise be silently created and migrated as an empty database.
-    guard FileManager.default.fileExists(atPath: NSString(string: dbPath).expandingTildeInPath) else {
-        throw CLIError("--db \(dbPath) does not exist (refusing to create an empty database)")
-    }
-    let storageDir = o.flags["storage-dir"] ?? URL(fileURLWithPath: dbPath).deletingLastPathComponent().path
-    return (dbPath, storageDir)
-}
-
 // MARK: - export / frame-image
 
 /// `2026-07-01`, `2026-07-01T09:30:00Z`, or epoch seconds/milliseconds -> epoch milliseconds.
@@ -541,7 +538,7 @@ func cmdExport(_ o: Options) async throws {
 
     let chunksRoot = NSString(string: o.flags["chunks-root"] ?? AppPaths.defaultStorageRoot).expandingTildeInPath
     let storageDir = o.flags["storage-dir"] ?? URL(fileURLWithPath: dbPath).deletingLastPathComponent().path
-    let db = DatabaseManager(databasePath: dbPath, storageRootPath: storageDir)
+    let db = DatabaseManager(databasePath: dbPath, storageRootPath: storageDir, safety: .inert)
     try await db.initialize()
 
     let summary = try await InputEventExporter(
@@ -575,7 +572,6 @@ func cmdFrameImage(_ o: Options) async throws {
     try encoded.data.write(to: URL(fileURLWithPath: NSString(string: outPath).expandingTildeInPath), options: .atomic)
     out("{\"width\":\(encoded.width),\"height\":\(encoded.height),\"bytes\":\(encoded.data.count),\"format\":\"\(format.rawValue)\"}")
 }
-
 
 @main
 struct RetraceCLI {

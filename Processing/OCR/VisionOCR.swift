@@ -111,10 +111,15 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// Perform OCR directly on a CGImage (for live screenshot use case)
     /// Uses the same .accurate pipeline as frame processing
     /// Returns TextRegions with **normalized coordinates** (0.0-1.0) for direct use with OCRNodeWithText
+    ///
+    /// The Vision call runs under `performWithWatchdog` (off the cooperative pool, bounded
+    /// wait) so a hung request can no longer pin a pool thread forever. Live timeouts are
+    /// logged and counted in `liveTimeoutGate`, not the shared pipeline breaker (see
+    /// `LiveOCRTimeoutGate` for the reasoning); an already-open shared breaker still makes
+    /// this fail fast.
     public func recognizeTextFromCGImage(_ cgImage: CGImage) async throws -> [TextRegion] {
-        // This path calls Vision synchronously with no watchdog, so during a cold model
-        // compile it would pin a cooperative-pool thread for the whole wait. Suspend on the
-        // shared warm-up gate first instead.
+        // Suspend on the shared warm-up gate first so a cold model compile (which can
+        // exceed the watchdog) is not mistaken for a hang and no lease is held meanwhile.
         let warmUp = await Self.ensureAccurateModelWarm(
             languages: recognitionLanguages,
             usesLanguageCorrection: true
@@ -125,34 +130,55 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
             )
         }
 
-        // Shared single CGImage per tick: Vision reads the caller's image
-        // directly (no BGRA/Data copy); scoped pool releases transients now.
-        return try autoreleasepool {
-            let memoryLease = VisionOCRMemoryLedger.begin(
-                tag: "processing.ocr.liveScreenshotVisionRequest",
-                function: "ui.live_screenshot_ocr",
-                reason: "ui.live_screenshot_ocr",
-                width: cgImage.width,
-                height: cgImage.height,
-                privateHeapTag: "processing.ocr.liveScreenshotPrivateHeap",
-                privateHeapFunction: "ui.live_screenshot_ocr"
-            )
-            defer {
-                VisionOCRMemoryLedger.end(lease: memoryLease, reason: "ui.live_screenshot_ocr")
-            }
+        // The lease spans the await below, so it cannot live inside an autoreleasepool closure.
+        let memoryLease = VisionOCRMemoryLedger.begin(
+            tag: "processing.ocr.liveScreenshotVisionRequest",
+            function: "ui.live_screenshot_ocr",
+            reason: "ui.live_screenshot_ocr",
+            width: cgImage.width,
+            height: cgImage.height,
+            privateHeapTag: "processing.ocr.liveScreenshotPrivateHeap",
+            privateHeapFunction: "ui.live_screenshot_ocr"
+        )
+        defer {
+            VisionOCRMemoryLedger.end(lease: memoryLease, reason: "ui.live_screenshot_ocr")
+        }
 
+        // Shared single CGImage per tick: Vision reads the caller's image
+        // directly (no BGRA/Data copy); scoped pools release transients promptly.
+        let (textRequest, handler) = autoreleasepool { () -> (VNRecognizeTextRequest, VNImageRequestHandler) in
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             let textRequest = VNRecognizeTextRequest()
             textRequest.recognitionLevel = .accurate
             textRequest.recognitionLanguages = recognitionLanguages
             textRequest.usesLanguageCorrection = true
+            return (textRequest, handler)
+        }
 
-            do {
-                try handler.perform([textRequest])
-            } catch {
-                throw ProcessingError.ocrFailed(underlying: error.localizedDescription)
-            }
+        let startedAt = Date()
+        do {
+            try await Self.performWithWatchdog(
+                request: textRequest,
+                handler: handler,
+                timeoutSeconds: Self.ocrRequestTimeoutSeconds,
+                liveGate: Self.liveTimeoutGate
+            )
+        } catch {
+            Log.recordLatency(
+                "processing.live_screenshot_ocr_failed_ms",
+                valueMs: Date().timeIntervalSince(startedAt) * 1000,
+                category: .processing
+            )
+            throw error
+        }
+        Log.recordLatency(
+            "processing.live_screenshot_ocr_ms",
+            valueMs: Date().timeIntervalSince(startedAt) * 1000,
+            category: .processing,
+            warningThresholdMs: 2_000
+        )
 
+        return autoreleasepool {
             guard let observations = textRequest.results else {
                 return []
             }
@@ -711,6 +737,9 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// threads permanently blocked inside `VNControlledCapacityTasksQueue`).
     static let circuitBreaker = OCRCircuitBreaker(threshold: 2)
 
+    /// Isolated timeout accounting for live-screenshot OCR. See `LiveOCRTimeoutGate`.
+    static let liveTimeoutGate = LiveOCRTimeoutGate()
+
     /// Whether Vision OCR is currently refusing new calls after repeated hangs.
     /// Exposed so callers (FrameProcessingQueue, UI) can check cheaply without
     /// provoking another failed attempt.
@@ -732,6 +761,7 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// a signal that a full app relaunch is required.
     public static func resetCircuitBreaker() {
         circuitBreaker.reset()
+        liveTimeoutGate.reset()
         // A wedged or restarted Vision may need to recompile its model, so let the next
         // request run a fresh (bounded, single-flight) warm-up instead of the 20s watchdog.
         accurateWarmUp.reset()
@@ -751,10 +781,14 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     /// stops the caller from waiting on it. Each timeout is a real, permanent
     /// leak of one thread plus its retained image buffer. circuitBreaker
     /// exists specifically to bound how many times that can happen.
+    ///
+    /// `liveGate` selects live-screenshot accounting: timeouts/successes are recorded in
+    /// that gate instead of the shared breaker (which still fails the call fast when open).
     private static func performWithWatchdog(
         request: VNRecognizeTextRequest,
         handler: VNImageRequestHandler,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        liveGate: LiveOCRTimeoutGate? = nil
     ) async throws {
         guard !circuitBreaker.isOpen else {
             throw ProcessingError.ocrFailed(
@@ -762,6 +796,13 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
                     + "\(circuitBreaker.threshold) times in a row and appears wedged in this "
                     + "process. OCR is paused to stop leaking threads/memory; use Restart OCR, "
                     + "or relaunch the app if that doesn't clear it."
+            )
+        }
+
+        if let liveGate, !liveGate.allowsAttempt() {
+            throw ProcessingError.ocrFailed(
+                underlying: "Live OCR is temporarily paused after repeated timeouts; "
+                    + "it will retry automatically in a few minutes, or use Restart OCR."
             )
         }
 
@@ -796,22 +837,34 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
             let timeoutWorkItem = DispatchWorkItem {
                 resumeGuard.fireOnce {
                     request.cancel()
-                    let justTripped = circuitBreaker.recordTimeout()
-                    if justTripped {
-                        Log.error(
-                            "[VisionOCR] Circuit breaker OPEN after \(circuitBreaker.threshold) consecutive "
-                                + "\(Int(timeoutSeconds))s timeouts -- Vision text recognition appears wedged. "
-                                + "OCR is paused for the rest of this process's lifetime to stop leaking "
-                                + "threads/memory. Use Restart OCR, or relaunch the app if that doesn't clear it.",
+                    if let liveGate {
+                        // Live-screenshot timeout: bounded by its own gate; the shared
+                        // pipeline breaker is intentionally left alone.
+                        let justTripped = liveGate.recordTimeout()
+                        Log.warning(
+                            "[VisionOCR] Live screenshot OCR exceeded \(Int(timeoutSeconds))s and was cancelled"
+                                + (justTripped ? "; live OCR paused for \(Int(liveGate.cooldown))s" : ""),
                             category: .processing
                         )
                     } else {
-                        Log.warning(
-                            "[VisionOCR] Request exceeded \(Int(timeoutSeconds))s and was cancelled "
-                                + "(consecutive timeout \(circuitBreaker.consecutiveTimeoutCount)/\(circuitBreaker.threshold)); "
-                                + "frame will be retried",
-                            category: .processing
-                        )
+                        let justTripped = circuitBreaker.recordTimeout()
+                        if justTripped {
+                            Log.error(
+                                "[VisionOCR] Circuit breaker OPEN after \(circuitBreaker.threshold) consecutive "
+                                    + "\(Int(timeoutSeconds))s timeouts -- Vision text recognition appears wedged. "
+                                    + "OCR is paused until the breaker is reset (Restart OCR or automatic "
+                                    + "recovery once pressure is nominal) or the app is relaunched, to stop "
+                                    + "leaking threads/memory.",
+                                category: .processing
+                            )
+                        } else {
+                            Log.warning(
+                                "[VisionOCR] Request exceeded \(Int(timeoutSeconds))s and was cancelled "
+                                    + "(consecutive timeout \(circuitBreaker.consecutiveTimeoutCount)/\(circuitBreaker.threshold)); "
+                                    + "frame will be retried",
+                                category: .processing
+                            )
+                        }
                     }
                     continuation.resume(throwing: ProcessingError.ocrFailed(
                         underlying: "Vision OCR request timed out after \(Int(timeoutSeconds))s and was cancelled"
@@ -830,13 +883,13 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
                     // `timeoutSeconds` after every normal, fast OCR call.
                     timeoutWorkItem.cancel()
                     resumeGuard.fireOnce {
-                        circuitBreaker.recordSuccess()
+                        if let liveGate { liveGate.recordSuccess() } else { circuitBreaker.recordSuccess() }
                         continuation.resume()
                     }
                 } catch {
                     timeoutWorkItem.cancel()
                     resumeGuard.fireOnce {
-                        circuitBreaker.recordSuccess()
+                        if let liveGate { liveGate.recordSuccess() } else { circuitBreaker.recordSuccess() }
                         continuation.resume(throwing: ProcessingError.ocrFailed(underlying: error.localizedDescription))
                     }
                 }

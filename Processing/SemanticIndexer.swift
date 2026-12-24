@@ -246,6 +246,9 @@ public actor SemanticIndexer {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let freshCutoffMs = nowMs - Int64(freshLaneWindow * 1000)
 
+        // Stage 0: line the dense vector file up with its registry and re-embed lost vectors.
+        await reconcileVectorIndex()
+
         // Stage 1: Fast on-device baseline sweep using Apple Foundation Models / NaturalLanguage
         // Runs independently of OpenRouter API key so local entity mesh, cognitive episodes,
         // and on-device vector embeddings are always generated.
@@ -290,9 +293,19 @@ public actor SemanticIndexer {
             var lane: String?
             var pool: [SemanticIndexQueries.PendingFrame] = []
 
+            var denylistedFrameIDs: [Int64] = []
+            var denylistKinds = Set<String>()
             for candidate in candidates {
                 guard appFilterPolicy.allows(bundleID: candidate.bundleID) else {
                     try await database.markSemanticFramesSkipped([candidate.frameID])
+                    continue
+                }
+
+                // Built-in cloud-upload denylist (password managers and their web vaults): these
+                // frames never leave the device, regardless of the user's per-app exclusions.
+                if let denial = CloudIndexingPolicy.denial(bundleID: candidate.bundleID, browserURL: candidate.browserUrl) {
+                    denylistedFrameIDs.append(candidate.frameID)
+                    denylistKinds.insert(denial.kind)
                     continue
                 }
 
@@ -303,6 +316,15 @@ public actor SemanticIndexer {
 
                 lane = candidateLane
                 pool.append(candidate)
+            }
+
+            if !denylistedFrameIDs.isEmpty {
+                try await database.markSemanticFramesSkipped(denylistedFrameIDs)
+                try? await database.recordMetricEvent(
+                    metricType: .semanticIndexDenylistSkip,
+                    metadata: "{\"count\":\(denylistedFrameIDs.count),\"stage\":\"deep\",\"matched\":\"\(denylistKinds.sorted().joined(separator: "+"))\"}"
+                )
+                Log.info("[SemanticIndexer] Skipped \(denylistedFrameIDs.count) frames from the cloud-upload denylist", category: .processing)
             }
 
             guard let resolvedLane = lane, !pool.isEmpty else {
@@ -397,9 +419,105 @@ public actor SemanticIndexer {
             _ = try? await cognitiveSessionizer.clusterFrames([pending])
 
             // 3. Generate on-device dense vector embedding
-            let embedding = await vectorEngine.embedTextOnDevice(finalDesc)
-            try? await vectorEngine.addVector(frameID: FrameID(value: frame.frameID), vector: embedding)
+            await embedAndIndex(text: finalDesc, frameID: frame.frameID, stage: "baseline")
         }
+        await vectorEngine.flushPendingPersist()
+    }
+
+    /// Embeds `text` on-device and adds it to the dense index.
+    private func embedAndIndex(text: String, frameID: Int64, stage: String) async {
+        await indexVector(await vectorEngine.embedTextOnDevice(text), frameID: frameID, stage: stage)
+    }
+
+    /// Adds an embedding to the dense index. A wrong-sized or all-zero embedding (no embeddable
+    /// words, model unavailable) is logged and skipped rather than stored: the engine rejects both,
+    /// and the old code swallowed that silently.
+    private func indexVector(_ embedding: [Float], frameID: Int64, stage: String) async {
+        do {
+            try await vectorEngine.addVector(frameID: FrameID(value: frameID), vector: embedding)
+        } catch {
+            Log.debug("[SemanticIndexer] Not indexing vector for frame \(frameID) (\(stage)): \(error.localizedDescription)", category: .processing)
+        }
+    }
+
+    private var vectorReconcileReported = false
+    private static let reembedSliceSize = 25
+
+    /// Emits the engine's load-time reconcile report once per launch, then re-embeds a bounded slice
+    /// of frames whose vectors were lost (registry row but no vector in `vectors.bin`, e.g. after a
+    /// crash inside the persist debounce window).
+    ///
+    /// Re-embedding is on-device and uses window title + OCR text, not the original description:
+    /// the original vision/baseline description is not retrievable by frame ID. It is the same NL
+    /// embedder, so the vectors are comparable, just built from different text. Frames that no
+    /// longer exist, belong to excluded apps, or carry a redaction reason are dropped from the
+    /// to-do list instead of embedded.
+    private func reconcileVectorIndex() async {
+        guard let engine = vectorEngine as? AcceleratedVectorEngine else { return }
+        do { try await engine.initialize() } catch {
+            Log.warning("[SemanticIndexer] Vector index init failed: \(error.localizedDescription)", category: .processing)
+            return
+        }
+
+        if !vectorReconcileReported {
+            vectorReconcileReported = true
+            if let report = await engine.takeReconcileReport() {
+                try? await database.recordMetricEvent(
+                    metricType: .vectorIndexReconcile,
+                    metadata: "{\"event\":\"load\",\"source\":\"\(report.source.rawValue)\",\"loaded\":\(report.loadedVectors),\"droppedGone\":\(report.droppedGoneFrames),\"healedMetadata\":\(report.healedMetadataRows),\"missing\":\(report.missingVectors),\"unverified\":\(report.unverifiedVectors)}"
+                )
+            }
+        }
+
+        let missing = await engine.missingVectorFrameIDs
+        guard !missing.isEmpty else { return }
+
+        var handled: [Int64] = []
+        var reembedded = 0
+        var skipped = 0
+        for frameID in missing.prefix(Self.reembedSliceSize) {
+            let frame: FrameReference?
+            do {
+                frame = try await database.getFrame(id: FrameID(value: frameID))
+            } catch {
+                continue // transient DB error: leave it on the list for the next cycle
+            }
+            handled.append(frameID)
+
+            guard let frame,
+                  frame.metadata.redactionReason == nil,
+                  appFilterPolicy.allows(bundleID: frame.metadata.appBundleID) else {
+                skipped += 1
+                continue
+            }
+
+            let ocr = try? await database.getOCRTextForFrame(frameID: frameID)
+            let text = [frame.metadata.windowName ?? ocr?.title, ocr.map { String($0.mainText.prefix(600)) }]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: ". ")
+            guard !text.isEmpty else {
+                skipped += 1
+                continue
+            }
+
+            let embedding = await engine.embedTextOnDevice(text)
+            do {
+                try await engine.addVector(frameID: FrameID(value: frameID), vector: embedding)
+                reembedded += 1
+            } catch {
+                skipped += 1
+            }
+        }
+
+        await engine.acknowledgeMissingVectors(handled)
+        await engine.flushPendingPersist()
+        let remaining = await engine.missingVectorFrameIDs.count
+        try? await database.recordMetricEvent(
+            metricType: .vectorIndexReconcile,
+            metadata: "{\"event\":\"reembed\",\"reembedded\":\(reembedded),\"skipped\":\(skipped),\"remaining\":\(remaining)}"
+        )
+        Log.info("[SemanticIndexer] Vector re-embed: \(reembedded) restored, \(skipped) skipped, \(remaining) remaining", category: .processing)
     }
 
     private func remainingDailyBudgetToday(nowMs: Int64) async throws -> Int {
@@ -443,8 +561,8 @@ public actor SemanticIndexer {
                     frameID: frame.frameID,
                     jpegData: jpeg,
                     appName: frame.bundleID,
-                    windowTitle: frame.windowName,
-                    browserURL: frame.browserUrl,
+                    windowTitle: frame.windowName.map(CloudIndexingPolicy.scrubURLs(in:)),
+                    browserURL: frame.browserUrl.map(CloudIndexingPolicy.scrubURLField),
                     relativeTimeDescription: timeDesc
                 ))
             } catch {
@@ -499,7 +617,7 @@ public actor SemanticIndexer {
 
                 // Update vector embedding with deep visual affordances
                 let deepVec = await vectorEngine.embedTextOnDevice(result.description)
-                try? await vectorEngine.addVector(frameID: FrameID(value: result.frameID), vector: deepVec)
+                await indexVector(deepVec, frameID: result.frameID, stage: "deep")
 
                 // The rest of this frame's near-identical run shares its description. Each sibling gets its own
                 // FTS row (retention deletes per frame, so rows must not be shared). Best-effort: a sibling that
@@ -509,7 +627,7 @@ public actor SemanticIndexer {
                         try await database.writeSemanticDescription(
                             frameID: sibling.frameID, description: result.description, indexedAtMs: indexedAtMs
                         )
-                        try? await vectorEngine.addVector(frameID: FrameID(value: sibling.frameID), vector: deepVec)
+                        await indexVector(deepVec, frameID: sibling.frameID, stage: "deep-sibling")
                         propagatedCount += 1
                     } catch {
                         Log.warning("[SemanticIndexer] Could not propagate description to frame \(sibling.frameID): \(error.localizedDescription)", category: .processing)
@@ -524,6 +642,7 @@ public actor SemanticIndexer {
                     metadata: "{\"reps\":\(parsed.count),\"propagated\":\(propagatedCount),\"groups\":\(runs.count),\"maxRun\":\((runs.map(\.count).max() ?? 0) + 1)}"
                 )
             }
+            await vectorEngine.flushPendingPersist()
 
             // Frames the reply did not describe: a reply cut off by the output limit that still produced entries
             // says the REQUEST was too big, so those frames go back without spending a retry strike.

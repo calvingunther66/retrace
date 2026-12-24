@@ -129,7 +129,10 @@ enum Schema {
         ]
     }
 
-    // Note: auto_vacuum must be set BEFORE creating tables, so it's handled in migration
+    // Note: `setAutoVacuum` is defined above but is intentionally NOT part of `initializationPragmas`
+    // and no migration applies it, so existing and new databases run with auto_vacuum=NONE (SQLite's
+    // default). auto_vacuum only takes effect on an empty database before the first table is created,
+    // or after a full VACUUM; converting an existing database is a deliberate, separate decision.
 
     // ┌─────────────────────────────────────────────────────────────────────────┐
     // │                         SCHEMA MIGRATIONS                               │

@@ -37,6 +37,25 @@ public struct AIEvidencePack: Sendable {
     public let timingsMs: [String: Double]
     /// facet label → id of the learned recipe that was applied to it (for outcome feedback).
     public let usedHints: [String: String]
+    /// What the query deadlines/concurrency gate did. A degraded run's empty result is inconclusive.
+    public let health: AIRetrievalHealth
+    /// Why nothing was found; set only when `evidence` is empty.
+    public let diagnosis: AIEmptyResultDiagnosis?
+
+    public init(
+        plan: AIQueryPlan, evidence: [AIEvidence], anchors: [AIAnchor], notes: [String],
+        timingsMs: [String: Double], usedHints: [String: String],
+        health: AIRetrievalHealth = AIRetrievalHealth(), diagnosis: AIEmptyResultDiagnosis? = nil
+    ) {
+        self.plan = plan
+        self.evidence = evidence
+        self.anchors = anchors
+        self.notes = notes
+        self.timingsMs = timingsMs
+        self.usedHints = usedHints
+        self.health = health
+        self.diagnosis = diagnosis
+    }
 
     public var isEmpty: Bool { evidence.isEmpty }
 
@@ -91,6 +110,9 @@ public actor AIEvidenceRetriever {
     private let ftsEngine: any FTSProtocol
     private let appNames: [String: String]
     private let memory: AISearchMemory?
+    private let limits: AIEvidenceLimits
+    private let gate: AIEvidenceSearchGate
+    private let now: @Sendable () -> ContinuousClock.Instant
 
     /// Words present in more than this share of all documents carry no signal ("window" is in ~94% of frames).
     private static let commonTermShare = 0.15
@@ -112,11 +134,19 @@ public actor AIEvidenceRetriever {
     private static let episodeGap: TimeInterval = 15 * 60
     private static let candidateLimit = 300
 
-    public init(database: any DatabaseProtocol, ftsEngine: any FTSProtocol, appNames: [String: String] = [:], memory: AISearchMemory? = nil) {
+    public init(
+        database: any DatabaseProtocol, ftsEngine: any FTSProtocol, appNames: [String: String] = [:], memory: AISearchMemory? = nil,
+        limits: AIEvidenceLimits = .default,
+        gate: AIEvidenceSearchGate = .shared,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    ) {
         self.database = database
         self.ftsEngine = ftsEngine
         self.appNames = appNames
         self.memory = memory
+        self.limits = limits
+        self.gate = gate
+        self.now = now
     }
 
     public func retrieve(plan: AIQueryPlan, maxEvidence: Int = 12) async -> AIEvidencePack {
@@ -124,6 +154,7 @@ public actor AIEvidenceRetriever {
         let start = clock.now
         var timings: [String: Double] = [:]
         var notes: [String] = []
+        let run = RetrievalRun(limits: limits, now: now)
 
         // Anchors: when was each named app last seen?
         var anchors: [AIAnchor] = []
@@ -139,7 +170,7 @@ public actor AIEvidenceRetriever {
         var usedHints: [String: String] = [:]
         for facet in plan.facets {
             let t0 = clock.now
-            let (found, facetNotes, recipeID) = await evidence(for: facet, plan: plan)
+            let (found, facetNotes, recipeID) = await evidence(for: facet, plan: plan, run: run)
             if let recipeID { usedHints[facet.label] = recipeID }
             timings["facet:" + (facet.terms.first ?? "scope")] = Self.ms(t0.duration(to: clock.now))
             notes.append(contentsOf: facetNotes)
@@ -163,13 +194,28 @@ public actor AIEvidenceRetriever {
         var evidence = order.compactMap { byFrame[$0] }
         if plan.recency == .latest { evidence.sort { $0.timestamp > $1.timestamp } }
         evidence = Array(evidence.prefix(maxEvidence))
+
+        let health = run.health
+        if health.timedOutQueries > 0 {
+            notes.append("Part of the history search timed out (a single query ran past \(AIEvidenceSearchGate.milliseconds(limits.queryTimeout) / 1000)s), so the evidence below may be incomplete.")
+        } else if health.isDegraded {
+            notes.append("The history search stopped early because it used up its time budget, so the evidence below may be incomplete.")
+        }
+        var diagnosis: AIEmptyResultDiagnosis?
+        if evidence.isEmpty {
+            diagnosis = await diagnoseEmpty(plan: plan, run: run)
+            if let diagnosis { notes.append(diagnosis.note()) }
+        }
         timings["total"] = Self.ms(start.duration(to: clock.now))
-        return AIEvidencePack(plan: plan, evidence: evidence, anchors: anchors, notes: notes, timingsMs: timings, usedHints: usedHints)
+        return AIEvidencePack(
+            plan: plan, evidence: evidence, anchors: anchors, notes: notes, timingsMs: timings,
+            usedHints: usedHints, health: health, diagnosis: diagnosis
+        )
     }
 
     // MARK: Per-facet retrieval
 
-    private func evidence(for facet: AIQueryFacet, plan: AIQueryPlan) async -> ([AIEvidence], [String], String?) {
+    private func evidence(for facet: AIQueryFacet, plan: AIQueryPlan, run: RetrievalRun) async -> ([AIEvidence], [String], String?) {
         var notes: [String] = []
 
         // Scope-only facet ("what was I doing in Xcode yesterday?"): latest activity in the scoped apps/time window.
@@ -186,11 +232,11 @@ public actor AIEvidenceRetriever {
         }
         var scopedMatches: [(match: FTSMatch, tier: Int)] = []
         if !scopedIDs.isEmpty {
-            scopedMatches = await search(facet: facet, plan: plan, appBundleIDs: scopedIDs, hint: hint)
+            scopedMatches = await search(facet: facet, plan: plan, appBundleIDs: scopedIDs, hint: hint, run: run)
         }
         var globalMatches: [(match: FTSMatch, tier: Int)] = []
         if scopedMatches.count < 5 {
-            globalMatches = await search(facet: facet, plan: plan, appBundleIDs: nil, hint: hint)
+            globalMatches = await search(facet: facet, plan: plan, appBundleIDs: nil, hint: hint, run: run)
             if !scopedIDs.isEmpty {
                 notes.append(scopedMatches.isEmpty
                     ? "No captured text in \(plan.apps.map(\.name).joined(separator: "/")) matched \"\(facet.label)\"; the search was widened to all apps."
@@ -213,9 +259,12 @@ public actor AIEvidenceRetriever {
             }
         }
         guard !merged.isEmpty else {
-            notes.append("Nothing in the captured history matched \"\(facet.label)\".")
+            notes.append(run.isStopped
+                ? "The search for \"\(facet.label)\" was cut short, so a missing match cannot be concluded."
+                : "Nothing in the captured history matched \"\(facet.label)\".")
             return ([], notes, hint?.recipeID)
         }
+        run.noteCandidates()
 
         let pool = selectPool(Array(merged.values), recency: plan.recency)
         func read(_ items: [Candidate]) async -> [AIEvidence] {
@@ -318,8 +367,8 @@ public actor AIEvidenceRetriever {
 
     // MARK: Search helpers
 
-    private func search(facet: AIQueryFacet, plan: AIQueryPlan, appBundleIDs: [String]?, hint: AISearchHint?) async -> [(match: FTSMatch, tier: Int)] {
-        let usable = await signalTerms(for: facet)
+    private func search(facet: AIQueryFacet, plan: AIQueryPlan, appBundleIDs: [String]?, hint: AISearchHint?, run: RetrievalRun) async -> [(match: FTSMatch, tier: Int)] {
+        let usable = await signalTerms(for: facet, run: run)
         let queries = Self.relaxingQueries(for: AIQueryFacet(label: facet.label, terms: usable))
 
         // "Latest" questions: FTS returns the best-RANKED rows, not the newest. A screen that is open all day
@@ -331,15 +380,16 @@ public actor AIEvidenceRetriever {
             ? [day, 3 * day, 7 * day, 30 * day, nil] : [nil]
         var result: [(match: FTSMatch, tier: Int)] = []
         for span in spans {
+            if run.isStopped { break }
             let start = span.map { (plan.timeEnd ?? plan.now).addingTimeInterval(-$0) } ?? plan.timeStart
             let filters = Self.filters(for: plan, start: start, appBundleIDs: appBundleIDs)
-            result = await runTiers(queries: queries, filters: filters, hint: hint)
+            result = await runTiers(queries: queries, filters: filters, hint: hint, run: run)
             if result.contains(where: { $0.tier == 0 }) { break }
         }
         return result
     }
 
-    private func runTiers(queries: [String], filters: SearchFilters, hint: AISearchHint?) async -> [(match: FTSMatch, tier: Int)] {
+    private func runTiers(queries: [String], filters: SearchFilters, hint: AISearchHint?, run: RetrievalRun) async -> [(match: FTSMatch, tier: Int)] {
         var seen = Set<Int64>()
         var collected: [(match: FTSMatch, tier: Int)] = []
 
@@ -349,12 +399,16 @@ public actor AIEvidenceRetriever {
         if let phrases = hint?.phrases.filter({ $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == " " } }), !phrases.isEmpty {
             let expr = phrases.map { "\"\($0)\"" }.joined(separator: " OR ")
             let q = "((text:(\(expr))) OR (otherText:(\(expr))))"
-            if let matches = try? await ftsEngine.search(query: q, filters: filters, limit: Self.candidateLimit, offset: 0) {
+            let engine = ftsEngine
+            if let matches = await guardedFTS(run, operation: "ask-ai hint search", { try await engine.search(query: q, filters: filters, limit: Self.candidateLimit, offset: 0) }) {
                 for m in matches where seen.insert(m.frameID.value).inserted { collected.append((m, 1)) }
             }
         }
         for (tier, query) in queries.enumerated() {
-            guard let matches = try? await ftsEngine.search(query: query, filters: filters, limit: Self.candidateLimit, offset: 0) else { continue }
+            if run.isStopped { break }
+            let engine = ftsEngine
+            guard let matches = await guardedFTS(run, operation: "ask-ai evidence search tier \(tier)", { try await engine.search(query: query, filters: filters, limit: Self.candidateLimit, offset: 0) }) else { continue }
+            run.noteTier(tier, of: queries.count)
             for m in matches {
                 if seen.insert(m.frameID.value).inserted {
                     collected.append((m, tier))
@@ -369,7 +423,7 @@ public actor AIEvidenceRetriever {
     }
 
     /// The facet's terms minus words that appear in most frames. Never drops everything.
-    private func signalTerms(for facet: AIQueryFacet) async -> [String] {
+    private func signalTerms(for facet: AIQueryFacet, run: RetrievalRun) async -> [String] {
         if totalDocuments == nil { totalDocuments = (try? await database.getFrameCount()) }
         guard let total = totalDocuments, total > 0 else { return facet.terms }
         var kept: [String] = []
@@ -378,7 +432,8 @@ public actor AIEvidenceRetriever {
             guard !clean.isEmpty else { continue }
             if termShare[clean] == nil {
                 let q = "((text:(\(clean)*)) OR (otherText:(\(clean)*)))"
-                if let df = try? await ftsEngine.documentFrequency(query: q) {
+                let engine = ftsEngine
+                if let df = await guardedFTS(run, operation: "ask-ai term frequency", { try await engine.documentFrequency(query: q) }), let df {
                     termShare[clean] = Double(df) / Double(total)
                 }
             }
@@ -426,6 +481,158 @@ public actor AIEvidenceRetriever {
     private func ocrText(frameID: Int64) async -> String {
         guard let t = try? await database.getOCRTextForFrame(frameID: frameID) else { return "" }
         return [t.mainText, t.chromeText ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    // MARK: Query guard (concurrency cap + deadline)
+
+    /// Runs one FTS call under the shared concurrency gate and a per-query deadline within the retrieval's total budget.
+    /// Returns nil when the call was skipped (budget spent / an earlier query already timed out), timed out, or failed;
+    /// the run records which, so an empty result can be told apart from "nothing matched".
+    ///
+    /// After the first timeout the run stops issuing queries: `FTSManager` is a single actor, so the abandoned statement
+    /// is still executing there and every later query would queue behind it and time out in turn.
+    private func guardedFTS<T: Sendable>(
+        _ run: RetrievalRun,
+        operation: String,
+        _ work: @escaping @Sendable () async throws -> T
+    ) async -> T? {
+        guard let timeout = run.reserveQuery() else { return nil }
+        let gate = self.gate
+        do {
+            try await gate.acquire(waitUpTo: timeout, operation: operation)
+        } catch let error as SearchError {
+            if case .timeout = error { run.noteTimeout() }
+            return nil
+        } catch {
+            return nil
+        }
+        do {
+            let value = try await AIDeadlineRace.run(
+                timeout: timeout, operation: operation, work: work,
+                onSettled: { await gate.release() }
+            )
+            run.noteSuccess()
+            return value
+        } catch let error as SearchError {
+            if case .timeout = error { run.noteTimeout() } else { run.noteFailure() }
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            run.noteFailure()
+            return nil
+        }
+    }
+
+    /// Per-retrieval state. A class (not actor state) because `retrieve` is re-entrant: overlapping retrievals on the
+    /// same retriever must not share budgets.
+    private final class RetrievalRun: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limits: AIEvidenceLimits
+        private let deadline: ContinuousClock.Instant
+        private let now: @Sendable () -> ContinuousClock.Instant
+        private var _health: AIRetrievalHealth
+        private var tripped = false
+        private var _deepestTier: Int?
+        private var _tierCount: Int?
+        private var _anyCandidates = false
+
+        init(limits: AIEvidenceLimits, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+            self.limits = limits
+            self.now = now
+            self.deadline = now().advanced(by: limits.totalBudget)
+            self._health = AIRetrievalHealth(
+                queryTimeoutMs: AIEvidenceSearchGate.milliseconds(limits.queryTimeout),
+                totalBudgetMs: AIEvidenceSearchGate.milliseconds(limits.totalBudget)
+            )
+        }
+
+        /// Timeout to use for the next query, or nil if it must not run.
+        func reserveQuery() -> Duration? {
+            lock.lock()
+            defer { lock.unlock() }
+            if tripped {
+                _health.skippedQueries += 1
+                return nil
+            }
+            let remaining = now().duration(to: deadline)
+            if remaining <= .zero {
+                _health.budgetExhausted = true
+                _health.skippedQueries += 1
+                tripped = true
+                return nil
+            }
+            return min(limits.queryTimeout, remaining)
+        }
+
+        func noteSuccess() { lock.lock(); _health.queriesRun += 1; lock.unlock() }
+        func noteFailure() { lock.lock(); _health.queriesRun += 1; _health.failedQueries += 1; lock.unlock() }
+        func noteTimeout() {
+            lock.lock()
+            _health.queriesRun += 1
+            _health.timedOutQueries += 1
+            tripped = true
+            lock.unlock()
+        }
+        func noteTier(_ tier: Int, of count: Int) {
+            lock.lock()
+            _deepestTier = max(_deepestTier ?? 0, tier)
+            _tierCount = max(_tierCount ?? 0, count)
+            lock.unlock()
+        }
+        func noteCandidates() { lock.lock(); _anyCandidates = true; lock.unlock() }
+
+        var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return tripped }
+        var health: AIRetrievalHealth { lock.lock(); defer { lock.unlock() }; return _health }
+        var deepestTier: Int? { lock.lock(); defer { lock.unlock() }; return _deepestTier }
+        var tierCount: Int? { lock.lock(); defer { lock.unlock() }; return _tierCount }
+        var anyCandidates: Bool { lock.lock(); defer { lock.unlock() }; return _anyCandidates }
+    }
+
+    // MARK: Empty-result diagnosis
+
+    /// Looks at capture coverage, app scope and index backlog (existing `DatabaseProtocol` reads, newest 200 frames only)
+    /// to say *why* nothing was found. Runs only when the pack is empty.
+    private func diagnoseEmpty(plan: AIQueryPlan, run: RetrievalRun) async -> AIEmptyResultDiagnosis {
+        let end = plan.timeEnd ?? plan.now
+        let start = plan.timeStart ?? end.addingTimeInterval(-AIEmptyResultDiagnosis.defaultWindow)
+        let limit = AIEmptyResultDiagnosis.sampleLimit
+
+        // Newest-first frames up to the window's end; everything at or after `start` is "in the window".
+        let recent = try? await database.getFramesBefore(timestamp: end.addingTimeInterval(1), limit: limit)
+        let inWindow = recent?.filter { $0.timestamp >= start }
+        let framesInWindow = inWindow?.count
+        let capped = (recent?.count ?? 0) >= limit && inWindow?.count == recent?.count
+        let lastCaptureAt = recent?.first?.timestamp
+
+        var backlog: Int?
+        var sampled: Int?
+        if let inWindow, !inWindow.isEmpty,
+           let statuses = try? await database.getFrameProcessingStatuses(frameIDs: inWindow.map { $0.id.value }) {
+            sampled = inWindow.count
+            // 0 pending, 1 processing, 4 not yet readable. (5-8 are redaction rewrites of frames that already have text.)
+            backlog = statuses.values.filter { $0 == 0 || $0 == 1 || $0 == 4 }.count
+        }
+
+        var appSeen: Bool?
+        for app in plan.apps.prefix(3) {
+            guard let segments = try? await database.getSegments(bundleID: app.bundleID, from: start, to: end, limit: 1, offset: 0) else { continue }
+            appSeen = (appSeen ?? false) || !segments.isEmpty
+        }
+
+        let health = run.health
+        let timedOut = health.isDegraded
+        let inputs = AIEmptyResultDiagnosis.Inputs(
+            timedOut: timedOut, framesInWindow: framesInWindow, appScoped: !plan.apps.isEmpty,
+            appSeenInWindow: appSeen, backlogFrames: backlog, sampledFrames: sampled, anyCandidates: run.anyCandidates
+        )
+        return AIEmptyResultDiagnosis(
+            cause: AIEmptyResultDiagnosis.classify(inputs), windowStart: start, windowEnd: end,
+            framesInWindow: framesInWindow, framesCapped: capped, appScoped: !plan.apps.isEmpty, appSeenInWindow: appSeen,
+            backlogFrames: backlog, sampledFrames: sampled,
+            lastCaptureAt: (framesInWindow ?? 1) == 0 ? lastCaptureAt : nil,
+            deepestTier: run.deepestTier, tierCount: run.tierCount, timedOut: timedOut
+        )
     }
 
     // MARK: Keyword-in-context

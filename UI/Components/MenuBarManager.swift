@@ -330,14 +330,14 @@ public class MenuBarManager: ObservableObject {
         if decision.shouldQueueReplay {
             hasPendingCapturePulse = true
             if let trigger = notification.userInfo?["trigger"] as? String {
-                Log.debug("[MenuBarCaptureFeedback] Queued replay trigger=\(trigger)", category: .ui)
+                Log.verbose("[MenuBarCaptureFeedback] Queued replay trigger=\(trigger)", category: .ui)
             }
             return
         }
 
         guard decision.shouldAnimateImmediately else { return }
         if let trigger = notification.userInfo?["trigger"] as? String {
-            Log.debug("[MenuBarCaptureFeedback] Pulse trigger=\(trigger)", category: .ui)
+            Log.verbose("[MenuBarCaptureFeedback] Pulse trigger=\(trigger)", category: .ui)
         }
         animateCapturePulseWithCommonMode()
     }
@@ -356,7 +356,7 @@ public class MenuBarManager: ObservableObject {
         case .restoreCurrentIcon:
             updateIconForCurrentState()
         case .replayQueuedPulse:
-            Log.debug("[MenuBarCaptureFeedback] Replaying queued pulse", category: .ui)
+            Log.verbose("[MenuBarCaptureFeedback] Replaying queued pulse", category: .ui)
             DispatchQueue.main.async { [weak self] in
                 self?.animateCapturePulseWithCommonMode()
             }

@@ -12,6 +12,7 @@ Processing/
 ├── ExtractRequestInstrumentation.swift # Request wrapper that drives extract-stage residual accounting
 ├── ProcessingManager.swift        # Main ProcessingProtocol implementation
 ├── FrameProcessingQueue.swift     # OCR pipeline orchestration + queue telemetry
+├── FailedBacklogRetryPolicy.swift # Per-session retry cap and backoff for requeuing `.failed` frames
 ├── SemanticIndexer.swift          # Cloud-vision deep indexing actor (OpenRouter); budget, lanes, dispatch, telemetry
 ├── SemanticFrameGrouper.swift     # Pure near-duplicate frame grouping (one request slot per unchanged screen) + SemanticFailureBackoff (retry spacing during outages)
 ├── SemanticBatchController.swift  # Pure batch-size controller + outcome policy + UTC-midnight helper (see file header for the safety model)
@@ -31,8 +32,7 @@ Processing/
 │   ├── TileGridConfig.swift       # Tile grid tuning
 │   └── TileOCRProcessor.swift     # Tile OCR processing helpers
 ├── Accessibility/
-│   ├── AccessibilityService.swift  # AccessibilityProtocol implementation
-│   └── TextElementFilter.swift     # Filter relevant text elements
+│   └── AccessibilityService.swift  # AccessibilityProtocol implementation
 │
 ├── TextMerger/
 │   └── TextMerger.swift            # Combine OCR + AX results
@@ -46,6 +46,8 @@ Processing/
     ├── RewriteRetryPolicyTests.swift          # Bounded automatic rewrite retry coverage
     ├── SemanticFrameGrouperTests.swift        # Grouping caps/anchor/priority-order + backoff ladder
     ├── SemanticBatchControllerTests.swift     # Batch controller invariants on the real 600-request failure history
+    ├── FailedBacklogRetryTests.swift          # Retry cap/backoff policy, and the real queue giving up on an unreadable frame
+    ├── TinyFrameOCRTests.swift                # 2x2 frames yield no text instead of failing
     ├── TestLogger.swift                       # Shared processing test logging helpers
     └── _future/
         ├── AccessibilityTests.swift
@@ -402,13 +404,3 @@ throw ProcessingError.imageConversionFailed
 - Accessibility extraction: <50ms
 - Memory: <200MB during OCR (Vision manages its own memory)
 - Queue: Process frames without falling behind at 0.5fps
-
-## Getting Started
-
-1. Create `Processing/OCR/VisionOCR.swift` with Vision framework
-2. Create `Processing/Accessibility/AccessibilityService.swift`
-3. Create `Processing/TextMerger/TextMerger.swift`
-4. Create `Processing/ProcessingManager.swift` conforming to `ProcessingProtocol`
-5. Write tests with sample images
-
-Start with Vision OCR since it's the core functionality, then add Accessibility support.

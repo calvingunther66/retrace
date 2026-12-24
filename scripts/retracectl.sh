@@ -113,7 +113,9 @@ PY
     ;;
   snapshot)
     mkdir -p "$SNAP_DIR"; rm -f "$SNAP_DIR/retrace.db" "$SNAP_DIR/retrace.db-"*
+    rm -f "$SNAP_DIR/vectors.journal"
     cp "$LIVE_DIR/vectors.bin" "$SNAP_DIR/" 2>/dev/null
+    cp "$LIVE_DIR/vectors.journal" "$SNAP_DIR/" 2>/dev/null
     sqlite3 "file:$LIVE_DIR/retrace.db?mode=ro" "VACUUM INTO '$SNAP_DIR/retrace.db'" && echo "snapshot: $SNAP_DIR" && ls -l "$SNAP_DIR"
     ;;
   cli)

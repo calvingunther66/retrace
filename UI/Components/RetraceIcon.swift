@@ -709,6 +709,7 @@ public struct RetraceIconView: View {
         .frame(width: side, height: side)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spokenLabel)
+        .accessibilityAddTraits(.isImage)
         .accessibilityHidden(spokenLabel.isEmpty)
     }
 }
@@ -734,17 +735,29 @@ public struct RetraceSymbol: View {
         if let spec = RetraceIcons.spec(forSystemName: systemName) {
             RetraceIconView(spec: spec, size: size, weight: RetraceIconWeight(weight), label: label)
         } else {
-            Image(systemName: systemName)
+            // Unmapped names fall back to the SF Symbol, which must honor the same `label` contract
+            // as the Retrace glyph: a custom name is spoken, `""` hides a decorative icon.
+            let symbol = Image(systemName: systemName)
                 .font(.system(size: size, weight: weight))
+            if let label {
+                if label.isEmpty {
+                    symbol.accessibilityHidden(true)
+                } else {
+                    symbol.accessibilityLabel(label)
+                }
+            } else {
+                symbol
+            }
         }
     }
 }
 
 public enum RetraceIcon {
-    /// A Retrace icon by glyph name (see `RetraceGlyphLibrary`).
+    /// A Retrace icon by glyph name (see `RetraceGlyphLibrary`). `label` is the spoken name; `nil`
+    /// uses the curated name for the glyph and `""` hides a decorative icon.
     public static func view(_ glyph: String, style: RetraceIconStyle = .plain, size: CGFloat = 16,
-                            weight: Font.Weight = .regular) -> some View {
-        RetraceIconView(spec: .init(glyph: glyph, style: style), size: size, weight: RetraceIconWeight(weight))
+                            weight: Font.Weight = .regular, label: String? = nil) -> some View {
+        RetraceIconView(spec: .init(glyph: glyph, style: style), size: size, weight: RetraceIconWeight(weight), label: label)
     }
 }
 

@@ -498,6 +498,7 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
+        let _ = UIDiagnostics.render("SettingsView.body")
         settingsBodyBase
             .onChange(of: shellViewModel.selectedTab) { newTab in
         let _ = UIDiagnostics.render("SettingsView.body")

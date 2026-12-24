@@ -28,6 +28,10 @@ actor MigrationRunner {
 
     /// Run all pending migrations
     func runMigrations() async throws {
+        // Refuse a database written by a newer build BEFORE anything (including the bookkeeping
+        // table creation below) can touch it. Throws `DatabaseSchemaError.schemaNewerThanApp`.
+        try Self.checkSchemaCompatibility(db: db)
+
         // Ensure schema_migrations table exists
         try createMigrationsTableIfNeeded()
 
@@ -85,8 +89,12 @@ actor MigrationRunner {
     }
 
     private func getAllMigrations() -> [Migration] {
-        // Return all migration instances in order
-        // New migrations should be added to this array
+        Self.makeAllMigrations()
+    }
+
+    /// All migration instances in order. New migrations should be added to this array.
+    /// Static so the newer-schema guard can ask "which versions does this build know?" without a runner.
+    static func makeAllMigrations() -> [Migration] {
         [
             V1_InitialSchema(),
             V2_UnfinalisedVideoTracking(),
@@ -111,7 +119,8 @@ actor MigrationRunner {
             V21_CognitiveMemorySystem(),
             V22_MemoryEntityTypeScopedUniqueness(),
             V23_SemanticRequestTelemetry(),
-            V24_InputEvents()
+            V24_InputEvents(),
+            V25_SemanticQueueIndex()
         ]
     }
 

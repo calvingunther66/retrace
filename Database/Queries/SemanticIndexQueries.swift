@@ -40,43 +40,78 @@ public enum SemanticIndexQueries {
 
     // MARK: - Selection
 
-    /// Selects up to `limit` pending/retryable frames, fresh (recently captured) frames first,
-    /// newest-first within each lane (deliberate recency bias for a memory tool: when the daily
-    /// backfill budget runs out mid-lane, we'd rather have indexed the screens closest to "now"
-    /// than the oldest ones in the backlog). Excludes non-finalized (WAL-only) and redacted frames.
+    /// Selects up to `limit` pending/retryable frames: never-tried (status 0), then handed back
+    /// (5), then failed (3); within each, fresh (recently captured) frames first, then fewest
+    /// retries, newest first (deliberate recency bias for a memory tool: when the daily backfill
+    /// budget runs out mid-lane, we'd rather have indexed the screens closest to "now" than the
+    /// oldest ones in the backlog). Excludes non-finalized (WAL-only) and redacted frames.
+    ///
+    /// The priority order is walked one tier at a time, each an ordered index seek
+    /// (`idx_frame_semantic_queue`). As a single `ORDER BY CASE …` it read and sorted the whole
+    /// backlog (hundreds of thousands of rows) on every batch.
     public static func selectPending(
         db: OpaquePointer,
         limit: Int,
         freshCutoffMs: Int64
     ) throws -> [PendingFrame] {
-        let sql = """
-            SELECT f.id, f.videoId, f.videoFrameIndex, f.createdAt, s.bundleID, s.windowName, s.browserUrl, f.segmentId
-            FROM frame f
-            JOIN segment s ON f.segmentId = s.id
-            WHERE f.semanticStatus IN (0, 3, 5)
-              AND f.encodedAt IS NOT NULL
-              AND f.redactionReason IS NULL
-              AND f.semanticRetryCount < 3
-            ORDER BY
-              CASE WHEN f.semanticStatus = 0 THEN 0 WHEN f.semanticStatus = 5 THEN 1 ELSE 2 END ASC,
-              CASE WHEN f.createdAt >= ? THEN 0 ELSE 1 END ASC,
-              f.semanticRetryCount ASC,
-              f.createdAt DESC
-            LIMIT ?;
-            """
+        var results: [PendingFrame] = []
+        guard limit > 0 else { return results }
 
+        let fresh = try prepare(db, pendingTierSQL(createdAtComparison: ">="))
+        defer { sqlite3_finalize(fresh) }
+        let older = try prepare(db, pendingTierSQL(createdAtComparison: "<"))
+        defer { sqlite3_finalize(older) }
+
+        for status in [0, 5, 3] as [Int32] {
+            for statement in [fresh, older] {
+                for retryCount in 0..<maxSelectableRetryCount {
+                    sqlite3_reset(statement)
+                    sqlite3_bind_int(statement, 1, status)
+                    sqlite3_bind_int(statement, 2, retryCount)
+                    sqlite3_bind_int64(statement, 3, freshCutoffMs)
+                    sqlite3_bind_int(statement, 4, Int32(limit - results.count))
+                    try appendRows(of: statement, db: db, to: &results)
+                    if results.count >= limit { return results }
+                }
+            }
+        }
+        return results
+    }
+
+    /// Frames that have failed this many times are no longer selected.
+    private static let maxSelectableRetryCount: Int32 = 3
+
+    static func pendingTierSQL(createdAtComparison: String) -> String {
+        """
+        SELECT f.id, f.videoId, f.videoFrameIndex, f.createdAt, s.bundleID, s.windowName, s.browserUrl, f.segmentId
+        FROM frame f
+        JOIN segment s ON f.segmentId = s.id
+        WHERE f.semanticStatus = ?1
+          AND f.semanticRetryCount = ?2
+          AND f.createdAt \(createdAtComparison) ?3
+          AND f.encodedAt IS NOT NULL
+          AND f.redactionReason IS NULL
+        ORDER BY f.createdAt DESC
+        LIMIT ?4;
+        """
+    }
+
+    private static func prepare(_ db: OpaquePointer, _ sql: String) throws -> OpaquePointer {
         var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
-
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            sqlite3_finalize(statement)
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
+        return statement
+    }
 
-        sqlite3_bind_int64(statement, 1, freshCutoffMs)
-        sqlite3_bind_int(statement, 2, Int32(limit))
-
-        var results: [PendingFrame] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+    private static func appendRows(
+        of statement: OpaquePointer,
+        db: OpaquePointer,
+        to results: inout [PendingFrame]
+    ) throws {
+        var code = sqlite3_step(statement)
+        while code == SQLITE_ROW {
             let frameID = sqlite3_column_int64(statement, 0)
             let videoID = sqlite3_column_int64(statement, 1)
             let frameIndex = Int(sqlite3_column_int64(statement, 2))
@@ -95,8 +130,11 @@ public enum SemanticIndexQueries {
                 browserUrl: browserUrl,
                 segmentID: segmentID
             ))
+            code = sqlite3_step(statement)
         }
-        return results
+        guard code == SQLITE_DONE else {
+            throw DatabaseError.queryFailed(query: "selectPending", underlying: String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     /// Selects newly OCR'd frames (semanticStatus = 0) for Stage 1 fast on-device baseline indexing.

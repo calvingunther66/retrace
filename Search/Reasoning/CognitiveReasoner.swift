@@ -1,15 +1,19 @@
 import Foundation
 import Shared
 
-/// Multi-hop associative retrieval orchestrator and reasoning engine for "Ask AI".
+/// Multi-hop associative retrieval orchestrator for "Ask AI" context.
 ///
-/// Replaces naive keyword context dumping with a 3-hop associative memory expansion:
-/// 1. Direct Hybrid Candidates (Lexical + Vector)
-/// 2. Temporal Neighborhood Expansion (±60s causal context)
-/// 3. Entity Graph Expansion (co-occurring files, URLs, tickets, collaborators)
+/// Replaces naive keyword context dumping with a 3-hop associative expansion:
+/// 1. Direct lexical candidates (FTS5 over OCR text, terms ORed for natural-language questions).
+///    This hop is lexical only: it does not consult the dense vector index.
+/// 2. Entity Graph Expansion (frames sharing co-occurring files, URLs, tickets, collaborators
+///    with entities matching the query).
+/// 3. Temporal Neighborhood Expansion (±60s of the top few direct/entity frames).
 ///
-/// Formats the context into an information-dense chronological storyboard grouped by Episode,
-/// and streams synthesized reasoning with verified jump-citations.
+/// Frames are selected in priority order (direct hits first, then alternating entity/temporal
+/// frames), and formatted into a chronological storyboard grouped by Episode. `streamAnswer`
+/// only forwards that context to OpenRouter and streams the reply back; it does not verify the
+/// model's `[Frame #ID]` citations (see `OpenRouterClient.extractCitations` for resolving them).
 public actor CognitiveReasoner: CognitiveReasonerProtocol {
 
     // MARK: - Dependencies

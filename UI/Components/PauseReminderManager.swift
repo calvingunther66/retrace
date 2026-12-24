@@ -215,7 +215,7 @@ public class PauseReminderManager: ObservableObject {
         let hasCompletedOnboarding = await coordinator.onboardingManager.hasCompletedOnboarding
         let isPausedState = MenuBarManager.shared?.isPausedState == true
 
-        Log.debug(
+        Log.verbose(
             "[PauseReminderManager] Reminder interval tick isCapturing=\(isCapturing) wasCapturing=\(wasCapturing) onboardingComplete=\(hasCompletedOnboarding) pausedState=\(isPausedState) reminderVisible=\(shouldShowReminder)",
             category: .ui
         )

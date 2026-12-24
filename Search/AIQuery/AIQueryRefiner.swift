@@ -45,7 +45,10 @@ extension AIEvidencePack {
             plan: mergedPlan, evidence: merged, anchors: anchors,
             notes: notes + ["Search terms were refined with the model's help for the parts that matched weakly."] + extra.notes,
             timingsMs: timingsMs.merging(Dictionary(uniqueKeysWithValues: extra.timingsMs.map { ("refine:" + $0.key, $0.value) })) { a, _ in a },
-            usedHints: usedHints.merging(extra.usedHints) { a, _ in a }
+            usedHints: usedHints.merging(extra.usedHints) { a, _ in a },
+            health: health.merged(with: extra.health),
+            // Whatever is still empty after a refinement round keeps the freshest explanation for why.
+            diagnosis: merged.isEmpty ? (extra.diagnosis ?? diagnosis) : nil
         )
     }
 }

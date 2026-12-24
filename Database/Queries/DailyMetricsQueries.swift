@@ -85,6 +85,9 @@ public enum DailyMetricsQueries {
         case redactionRulesUpdated = "redaction_rules_updated"
         case masterKeyFlow = "master_key_flow"  // metadata: JSON {action, source, ...}
         case phraseLevelRedactionRulesUpdated = "phrase_level_redaction_rules_updated"
+        case phraseRedactionMaskedWithoutKey = "phrase_redaction_masked_without_key"  // metadata: JSON {nodes, frames} (aggregated, <= 1 row/minute); phrase-matched OCR nodes masked in the index with no master key, originals NOT kept
+        case secretScrubberHit = "secret_scrubber_hit"  // metadata: JSON {label, count, frames, recoverable} (one row per label, aggregated <= 1 row/label/minute)
+        case secretScrubberToggle = "secret_scrubber_toggle"  // metadata: JSON {enabled, hasMasterKey, source}
 
         // AI visual semantic indexing metrics
         case aiSearchRetrieval = "ai_search_retrieval"  // metadata: JSON {planner, facets, evidenceFrames, scoped, memoryHit?, ms}
@@ -92,9 +95,13 @@ public enum DailyMetricsQueries {
         case aiSearchAgent = "ai_search_agent"  // metadata: JSON {outcome: success|failed, toolCalls, modelCalls, framesShown, ms}
         case aiSearchMemoryUpdate = "ai_search_memory_update"  // metadata: JSON {facetsLearned, citedFrames}
         case aiSearchAnswer = "ai_search_answer"  // metadata: JSON {outcome: success|failed|no_evidence, cited, source: ui|deeplink}
+        case aiSearchTimeout = "ai_search_timeout"  // metadata: JSON {kind: query|budget, timedOutQueries, skippedQueries, budgetMs, queryDeadlineMs, ms}
+        case aiSearchEmptyDiagnosis = "ai_search_empty_diagnosis"  // metadata: JSON {cause, relaxationTier?, framesInWindow?, framesInScope?, backlog?, timedOut}; cause is a closed enum, never question text
         case semanticIndexBatchOutcome = "semantic_index_batch_outcome"  // metadata: JSON {outcome, lane?, count?, n?, parsed?, finish?, truncated?, errorKind?, arm?}
         case semanticIndexBatchSizeChange = "semantic_index_batch_size_change"  // metadata: JSON {from, to, reason}
         case semanticIndexQuotaStop = "semantic_index_quota_stop"  // metadata: JSON {kind: daily_429, resumeAtUtc}
+        case vectorIndexReconcile = "vector_index_reconcile"  // metadata: JSON {event: load|reembed, source?, loaded?, droppedGone?, healedMetadata?, missing?, unverified?, reembedded?, skipped?, remaining?}
+        case semanticIndexDenylistSkip = "semantic_index_denylist_skip"  // metadata: JSON {count, stage: baseline|deep, matched: app|host}
         case semanticIndexFramesPropagated = "semantic_index_frames_propagated"  // metadata: JSON {reps, propagated, groups, maxRun}
         case semanticIndexBackoff = "semantic_index_backoff"  // metadata: JSON {streak, delaySec}
         case semanticIndexingToggle = "semantic_indexing_toggle"  // metadata: JSON {enabled}
@@ -142,6 +149,13 @@ public enum DailyMetricsQueries {
         case frameDeleted = "frame_deleted"
         case segmentDeleted = "segment_deleted"
         case videoRewriteOutcome = "video_rewrite_outcome"
+
+        // Database safety / fault handling (emitted from Database/DatabaseManager.swift)
+        case dbBackupCreated = "db_backup_created"  // metadata: JSON {fromVersion, toVersion, bytes, ms, pruned}
+        case dbBackupSkipped = "db_backup_skipped"  // metadata: JSON {reason: low_disk|unknown_free_space|failed, fromVersion, toVersion, requiredBytes?, availableBytes?, error?}
+        case dbFaultDetected = "db_fault_detected"  // metadata: JSON {class: corruption|not_a_database|io_error|disk_full, source, code, extendedCode, latched}
+        case dbIntegrityCheck = "db_integrity_check"  // metadata: JSON {outcome: ok|corrupt|interrupted|error|skipped, ms, tables, reason?}
+        case dbWalCheckpointWarning = "db_wal_checkpoint_warning"  // metadata: JSON {walBytes, busy, log, checkpointed, consecutive}
     }
 
     // MARK: - Insert
