@@ -2259,9 +2259,10 @@ struct FrameWithURLOverlay<Content: View>: View {
                                 viewModel.isHoveringURL = hovering
                             },
                             onClick: {
-                                viewModel.openURLInBrowser()
-                                // Keep browser frontmost after opening external link.
-                                TimelineWindowController.shared.hide(restorePreviousFocus: false)
+                                if viewModel.openURLInBrowser() {
+                                    // Keep browser frontmost after opening external link.
+                                    TimelineWindowController.shared.hide(restorePreviousFocus: false)
+                                }
                             }
                         )
                         // Apply the same zoom transformations as the frame content

@@ -99,7 +99,7 @@ public struct ContentView: View {
             setupNotifications()
         }
         .onOpenURL { url in
-            Log.info("[ContentView] onOpenURL received: \(url)", category: .ui)
+            Log.info("[ContentView] onOpenURL received: host=\(url.host ?? "nil")", category: .ui)
             deeplinkHandler.handle(url)
         }
         .onChange(of: deeplinkHandler.activeRoute) { route in
@@ -204,7 +204,7 @@ public struct ContentView: View {
 
     private func handleDeeplink(_ route: DeeplinkRoute?) {
         guard let route = route else { return }
-        Log.info("[ContentView] handleDeeplink route=\(String(describing: route))", category: .ui)
+        Log.info("[ContentView] handleDeeplink route=\(route.logName)", category: .ui)
 
         switch route {
         case let .search(query, timestamp, appBundleID):

@@ -369,6 +369,7 @@ retrace/
     │   ├── RetraceComponents.swift # Badge, Meter, Switch, Field, Tile, SectionHeader
     │   ├── RetraceFontRegistry.swift # One-time registration of bundled fonts
     │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
+    │   ├── CapturedURLPolicy.swift # HTTP(S)-only check before opening links found in recordings
     │   ├── HoverLatchedScrollMonitor.swift # Shared nested-scroll latch helper for hover-routed inner scroll regions
     │   └── ProcessMonitorModels.swift # System Monitor snapshot/models + ranking helpers
     ├── ViewModels/              # View models (Dashboard, Search, Timeline, Feedback, Settings)

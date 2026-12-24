@@ -262,9 +262,15 @@ public class TimelineWindowController: NSObject {
     nonisolated static func shouldHandleTimelineKeyboardShortcuts(
         isTimelineVisible: Bool,
         frontmostProcessID: pid_t?,
-        currentProcessID: pid_t
+        currentProcessID: pid_t,
+        eventTargetsKeyTimelineWindow: Bool = false
     ) -> Bool {
-        guard isTimelineVisible, let frontmostProcessID else { return false }
+        guard isTimelineVisible else { return false }
+        // Nonactivating panels can own keyboard focus without owning the menu bar.
+        // Trust a local event addressed to the key timeline window; global events
+        // still require Retrace to be frontmost.
+        if eventTargetsKeyTimelineWindow { return true }
+        guard let frontmostProcessID else { return false }
         return frontmostProcessID == currentProcessID
     }
 
@@ -345,6 +351,14 @@ public class TimelineWindowController: NSObject {
         }
 
         return !isTimelineVisibleToClients || !hasVisibleTimelineWindow
+    }
+
+    nonisolated static func shouldFinishHideTransitionCleanup(
+        requestGeneration: UInt64,
+        currentGeneration: UInt64,
+        presentationState: PresentationState
+    ) -> Bool {
+        requestGeneration == currentGeneration && presentationState == .hidden
     }
 
     nonisolated static func reconciledPresentationState(
@@ -505,13 +519,20 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    private func shouldHandleTimelineKeyboardShortcuts() -> Bool {
+    private func shouldHandleTimelineKeyboardShortcuts(for event: NSEvent? = nil) -> Bool {
         let currentProcessID = ProcessInfo.processInfo.processIdentifier
         let frontmostProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let eventTargetsKeyTimelineWindow: Bool
+        if let eventWindow = event?.window, let window {
+            eventTargetsKeyTimelineWindow = eventWindow === window && window.isKeyWindow
+        } else {
+            eventTargetsKeyTimelineWindow = false
+        }
         return Self.shouldHandleTimelineKeyboardShortcuts(
             isTimelineVisible: isVisible,
             frontmostProcessID: frontmostProcessID,
-            currentProcessID: currentProcessID
+            currentProcessID: currentProcessID,
+            eventTargetsKeyTimelineWindow: eventTargetsKeyTimelineWindow
         )
     }
 
@@ -726,6 +747,7 @@ public class TimelineWindowController: NSObject {
         if reconciledState == .visible {
             Self.setEmergencyTimelineVisible(true)
             startObservingApplicationActivation()
+            scheduleCoordinatorTimelineVisible(true)
         } else if reconciledState == .hidden {
             Self.setEmergencyTimelineVisible(false)
             stopObservingApplicationActivation()
@@ -827,14 +849,14 @@ public class TimelineWindowController: NSObject {
         )
 
         prepareForHiddenStateTransition(reason: "external-dismissal.\(reason)")
-        applyHiddenState(
+        let generation = applyHiddenState(
             restorePreviousFocus: restorePreviousFocus,
             hideRequestedAt: nil,
             reason: "external-dismissal.\(reason)"
         )
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.finishHideTransitionCleanup()
+            await self.finishHideTransitionCleanup(generation: generation)
         }
     }
 
@@ -939,7 +961,7 @@ public class TimelineWindowController: NSObject {
         restorePreviousFocus: Bool,
         hideRequestedAt: CFAbsoluteTime?,
         reason _: String
-    ) {
+    ) -> UInt64 {
         let wasHidingToShowDashboard = isHidingToShowDashboard
         isHiding = false
 
@@ -958,6 +980,8 @@ public class TimelineWindowController: NSObject {
             window.orderOut(nil)
         }
         presentationState = .hidden
+        // Reserve the hide's ordering before deferred cleanup can race a reopen.
+        let generation = advanceCoordinatorTimelineVisibilityGeneration()
         Self.setEmergencyTimelineVisible(false)
         lastHiddenAt = Date()
         suppressLiveScrollUntil = 0
@@ -979,16 +1003,51 @@ public class TimelineWindowController: NSObject {
             wasHidingToShowDashboard: wasHidingToShowDashboard,
             hideRequestedAt: hideRequestedAt
         )
+        return generation
     }
 
-    private func finishHideTransitionCleanup() async {
+    /// A reopen that supersedes hide cleanup must still answer `hideAndWait` callers.
+    /// If a newer hide superseded it instead, that hide's own cleanup resumes them.
+    private func resumeHideWaitersIfReopened() {
+        switch presentationState {
+        case .showing, .visible:
+            hideCompletionCoordinator.resumeAll(hidden: false)
+        case .hiding, .hidden:
+            break
+        }
+    }
+
+    private func finishHideTransitionCleanup(generation: UInt64) async {
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else {
+            resumeHideWaitersIfReopened()
+            return
+        }
         // Mark timeline hidden before post-hide refresh so frame reads can use relaxed timing.
-        let generation = advanceCoordinatorTimelineVisibilityGeneration()
         await setCoordinatorTimelineVisibleIfCurrent(false, generation: generation)
+
+        // The actor hop can yield to show(); never tear down that newer session.
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else {
+            resumeHideWaitersIfReopened()
+            return
+        }
 
         hideCompletionCoordinator.resumeAll(hidden: true)
 
         await compactHiddenPresentationState()
+
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else { return }
 
         onClose?()
         TimelineScaleFactor.resetCache()
@@ -1326,16 +1385,7 @@ public class TimelineWindowController: NSObject {
 
         // If we're in the middle of hiding, cancel the animation and snap back to visible
         if isHiding, let window = window {
-            isHiding = false
-            presentationState = .visible
-            // Cancel any running animation by setting duration to 0
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0
-                window.animator().alphaValue = 1
-            })
-            Self.setEmergencyTimelineVisible(true)
-            hideCompletionCoordinator.resumeAll(hidden: false)
-            startObservingApplicationActivation()
+            resumeVisibleSessionCancellingHide(window: window)
             return
         }
 
@@ -1620,6 +1670,48 @@ public class TimelineWindowController: NSObject {
         deferredLiveActivationTask = nil
     }
 
+    /// Abandon an in-progress hide so its completion cannot act on the window that is being shown again.
+    private func cancelInProgressHide() {
+        guard isHiding else { return }
+        isHiding = false
+        isHidingToShowDashboard = false
+        hideCompletionCoordinator.resumeAll(hidden: false)
+    }
+
+    /// Reopen the timeline while it is still fading out. `hide()` has already torn down the
+    /// interactive session (event monitors, tape, focus, session metrics), so rebuild it here.
+    private func resumeVisibleSessionCancellingHide(window: NSWindow) {
+        cancelInProgressHide()
+        presentationState = .visible
+        // Cancel any running animation by setting duration to 0
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0
+            window.animator().alphaValue = 1
+        })
+        Self.setEmergencyTimelineVisible(true)
+
+        // hide() hands focus back to the previous app before the fade ends.
+        captureFocusRestoreTarget()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        startObservingApplicationActivation()
+        setupEventMonitors()
+
+        sessionStartTime = Date()
+        sessionScrubDistance = 0
+        if let viewModel = timelineViewModel {
+            viewModel.resetVisibleSessionScrubTracking()
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                viewModel.isTapeHidden = false
+            }
+            scheduleDeferredSearchOverlayRestoreIfNeeded(
+                viewModel: viewModel,
+                isLiveMode: viewModel.isInLiveMode
+            )
+        }
+        scheduleCoordinatorTimelineVisible(true)
+    }
+
     private static func preservedSearchOverlayRestoreDelayMs(isLiveMode: Bool) -> Int {
         isLiveMode ? liveSearchOverlayRestoreDelayMs : historicalSearchOverlayRestoreDelayMs
     }
@@ -1676,6 +1768,8 @@ public class TimelineWindowController: NSObject {
 
             NSApp.activate(ignoringOtherApps: true)
             self.window?.makeKey()
+            // A live open may initially have been rejected while the app was hidden.
+            self.scheduleCoordinatorTimelineVisible(true)
         }
     }
 
@@ -1687,6 +1781,7 @@ public class TimelineWindowController: NSObject {
         isHiding = true
         presentationState = .hiding
         prepareForHiddenStateTransition(reason: "hide")
+        let visibilityGenerationAtHide = coordinatorTimelineVisibilityGeneration
 
         // Don't save position on hide - window stays in memory
         // Position is only saved on app termination (see savePositionForTermination)
@@ -1704,13 +1799,16 @@ public class TimelineWindowController: NSObject {
             window.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.applyHiddenState(
+                // Every reopen advances the generation. Do not also require `isHiding`: a window
+                // destroyed mid-fade clears it, and skipping cleanup then would leave capture paused.
+                guard let self,
+                      self.coordinatorTimelineVisibilityGeneration == visibilityGenerationAtHide else { return }
+                let generation = self.applyHiddenState(
                     restorePreviousFocus: restorePreviousFocus,
                     hideRequestedAt: hideRequestStartedAt,
                     reason: "hide"
                 )
-                await self.finishHideTransitionCleanup()
+                await self.finishHideTransitionCleanup(generation: generation)
             }
         })
 
@@ -2047,7 +2145,7 @@ public class TimelineWindowController: NSObject {
         deeplinkSearchInvocationCounter += 1
         let invocationID = deeplinkSearchInvocationCounter
         Log.info(
-            "[DeeplinkSearch] Invocation #\(invocationID) source=\(source), query=\(query ?? "nil"), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")",
+            "[DeeplinkSearch] Invocation #\(invocationID) source=\(source), queryLength=\(query?.count ?? 0), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")",
             category: .ui
         )
 
@@ -2480,6 +2578,7 @@ public class TimelineWindowController: NSObject {
     /// Fade in the prepared window (called after data is loaded)
     private func fadeInPreparedWindow() {
         guard let window = window, let coordinator = coordinator else { return }
+        cancelInProgressHide()
         cancelWindowFadeIn(reason: "fadeInPreparedWindow")
 
         // Reattach SwiftUI view if it was detached (on hide, we remove it from superview to stop display cycle)
@@ -3084,7 +3183,7 @@ extension TimelineWindowController {
 
     @discardableResult
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard shouldHandleTimelineKeyboardShortcuts() else {
+        guard shouldHandleTimelineKeyboardShortcuts(for: event) else {
             return false
         }
 
