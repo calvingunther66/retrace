@@ -162,6 +162,7 @@ public actor ServiceContainer {
             config: .default
         )
         self.archiveRecall = ArchiveRecall(database: database, config: .default)
+
         // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
         self.semanticIndexer = SemanticIndexer(
             database: database,
@@ -258,6 +259,7 @@ public actor ServiceContainer {
             config: .default
         )
         self.archiveRecall = ArchiveRecall(database: database, config: .default)
+
         // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
         self.semanticIndexer = SemanticIndexer(
             database: database,
@@ -751,6 +753,7 @@ public actor ServiceContainer {
         // Stop archive manager
         await archiveManager.stop()
         Log.info("✓ Archive manager stopped", category: .app)
+
         // Stop semantic indexer
         await semanticIndexer.stop()
         Log.info("✓ Semantic indexer stopped", category: .app)
