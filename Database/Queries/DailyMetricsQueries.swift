@@ -92,6 +92,7 @@ public enum DailyMetricsQueries {
         // AI visual semantic indexing metrics
         case aiSearchRetrieval = "ai_search_retrieval"  // metadata: JSON {planner, facets, evidenceFrames, scoped, memoryHit?, ms}
         case aiSearchRefinement = "ai_search_refinement"  // metadata: JSON {weakBefore, weakAfter, evidenceBefore, evidenceAfter, ms}
+        case aiSearchAgent = "ai_search_agent"  // metadata: JSON {outcome: success|failed, toolCalls, modelCalls, framesShown, ms}
         case aiSearchMemoryUpdate = "ai_search_memory_update"  // metadata: JSON {facetsLearned, citedFrames}
         case aiSearchAnswer = "ai_search_answer"  // metadata: JSON {outcome: success|failed|no_evidence, cited, source: ui|deeplink}
         case aiSearchTimeout = "ai_search_timeout"  // metadata: JSON {kind: query|budget, timedOutQueries, skippedQueries, budgetMs, queryDeadlineMs, ms}
@@ -101,6 +102,8 @@ public enum DailyMetricsQueries {
         case semanticIndexQuotaStop = "semantic_index_quota_stop"  // metadata: JSON {kind: daily_429, resumeAtUtc}
         case vectorIndexReconcile = "vector_index_reconcile"  // metadata: JSON {event: load|reembed, source?, loaded?, droppedGone?, healedMetadata?, missing?, unverified?, reembedded?, skipped?, remaining?}
         case semanticIndexDenylistSkip = "semantic_index_denylist_skip"  // metadata: JSON {count, stage: baseline|deep, matched: app|host}
+        case semanticIndexFramesPropagated = "semantic_index_frames_propagated"  // metadata: JSON {reps, propagated, groups, maxRun}
+        case semanticIndexBackoff = "semantic_index_backoff"  // metadata: JSON {streak, delaySec}
         case semanticIndexingToggle = "semantic_indexing_toggle"  // metadata: JSON {enabled}
         case phraseLevelRedactionReveal = "phrase_level_redaction_reveal"
         case phraseLevelRedactionQueuedHover = "phrase_level_redaction_queued_hover"  // metadata: JSON {nodeID, frameID, processingStatus}

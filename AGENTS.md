@@ -287,6 +287,7 @@ retrace/
 │   ├── URLExtractor.swift       # URL extraction from OCR text
 │   ├── SemanticIndexer.swift    # OpenRouter-backed CMS semantic indexing actor
 │   ├── SemanticBatchController.swift # Pure batch-size controller (5→8→12, permanent N=5 control arm, size-signal hard stops, yield stop-loss) + SemanticOutcomePolicy + SemanticQuotaTime
+│   ├── SemanticFrameGrouper.swift # Pure near-duplicate grouping (one representative per unchanged screen; description is copied to its run) + SemanticFailureBackoff (spaces retries during provider outages)
 │   ├── OCR/                     # Vision framework OCR
 │   ├── Accessibility/           # Accessibility API integration
 │   ├── TextMerger/              # Text merging utilities
@@ -302,7 +303,7 @@ retrace/
 │   ├── EntityMesh/              # EntityMeshManager: knowledge graph over extracted entities
 │   ├── Episodic/                # CognitiveSessionizer: episodic clustering of frames
 │   ├── Reasoning/               # CognitiveReasoner: multi-hop reasoning over mesh + episodes
-│   ├── AIQuery/                 # Ask AI engine: AIQueryPlanner → AIEvidenceRetriever (+AISearchMemory learned hints, AIQueryRefiner model-assisted refinement) → passage-level evidence
+│   ├── AIQuery/                 # Ask AI engine: AIScreenAgent + AIAgentTools (tool-use: isolate app → search words; preferred cloud path) with fallback AIQueryPlanner → AIEvidenceRetriever (+AISearchMemory learned hints, AIQueryRefiner model-assisted refinement) → passage-level evidence
 │   ├── OnDevice/                # OnDeviceLanguageModel: Apple FoundationModels provider for Ask AI answers + query refinement (fallback when the cloud model is unavailable)
 │   ├── OpenRouter/              # OpenRouter-backed semantic indexing pipeline (OpenRouterClient, DescriptionSalvageParser: tolerant per-entry parser for truncated/odd vision replies)
 │   └── Tests/

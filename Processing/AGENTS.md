@@ -14,6 +14,7 @@ Processing/
 ├── FrameProcessingQueue.swift     # OCR pipeline orchestration + queue telemetry
 ├── FailedBacklogRetryPolicy.swift # Per-session retry cap and backoff for requeuing `.failed` frames
 ├── SemanticIndexer.swift          # Cloud-vision deep indexing actor (OpenRouter); budget, lanes, dispatch, telemetry
+├── SemanticFrameGrouper.swift     # Pure near-duplicate frame grouping (one request slot per unchanged screen) + SemanticFailureBackoff (retry spacing during outages)
 ├── SemanticBatchController.swift  # Pure batch-size controller + outcome policy + UTC-midnight helper (see file header for the safety model)
 ├── URLExtractor.swift             # URL extraction from OCR text
 ├── OCR/
@@ -43,6 +44,7 @@ Processing/
     ├── PhraseLevelRedactionTests.swift        # Manual + automatic OCR phrase-level redaction coverage
     ├── VisionOCRWarmUpTests.swift             # Warm-up gate single-flight/reset semantics + breaker trip
     ├── RewriteRetryPolicyTests.swift          # Bounded automatic rewrite retry coverage
+    ├── SemanticFrameGrouperTests.swift        # Grouping caps/anchor/priority-order + backoff ladder
     ├── SemanticBatchControllerTests.swift     # Batch controller invariants on the real 600-request failure history
     ├── FailedBacklogRetryTests.swift          # Retry cap/backoff policy, and the real queue giving up on an unreadable frame
     ├── TinyFrameOCRTests.swift                # 2x2 frames yield no text instead of failing

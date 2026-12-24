@@ -40,7 +40,7 @@ Database/
 ├── Queries/
 │   ├── FrameQueries.swift     # Frame CRUD operations
 │   ├── SegmentQueries.swift   # Segment CRUD operations
-│   ├── InputEventQueries.swift # Input events: batch insert, timestamp-based pre/down/post frame linking, fetch, retention delete
+│   ├── InputEventQueries.swift # Input events: batch insert, timestamp-based pre/down/post frame linking, fetch, export frame facts, retention delete
 │   └── DocumentQueries.swift  # Document/FTS operations
 └── Tests/
     ├── AsyncQueuePipelineTests.swift
@@ -51,9 +51,9 @@ Database/
     ├── MigrationTests.swift
     ├── OCRPipelineTests.swift
     ├── QueryBuilderTests.swift
-    ├── SemanticIndexRetryStatusTests.swift  # status-5 restore after failed attempts + V23 telemetry round-trip on a real SQLite
+    ├── SemanticIndexRetryStatusTests.swift  # status-5 restore after failed attempts + V23 telemetry round-trip, per-frame propagated description rows on a real SQLite
     ├── SemanticPendingSelectionTests.swift  # selectPending equals the sorted query it replaced; every tier seeks the index
-    ├── InputEventTests.swift                # V24 schema/idempotence, round trip, secure-field refusal, strict-pre/down/post linking, FK SET NULL, retention
+    ├── InputEventTests.swift                # V24 schema/idempotence, round trip, secure-field refusal, strict-pre/down/post linking, FK SET NULL, retention, export frame facts
     └── TestLogger.swift
 ```
 

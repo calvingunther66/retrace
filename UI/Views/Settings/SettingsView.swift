@@ -501,6 +501,7 @@ public struct SettingsView: View {
         let _ = UIDiagnostics.render("SettingsView.body")
         settingsBodyBase
             .onChange(of: shellViewModel.selectedTab) { newTab in
+        let _ = UIDiagnostics.render("SettingsView.body")
                 postSelectedTabNotification(newTab)
             }
             .onReceive(NotificationCenter.default.publisher(for: .openSettingsPower)) { _ in
