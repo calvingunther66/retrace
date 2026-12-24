@@ -221,6 +221,7 @@ public actor CGWindowListCapture {
     }
 
     private struct VisibleWindowContext: Sendable {
+        let windowID: CGWindowID
         let appBundleID: String?
         let appName: String?
         let windowName: String?
@@ -252,8 +253,6 @@ public actor CGWindowListCapture {
     private let privateWindowStateRetentionInterval: TimeInterval = 90
 
     private let redactionBlurRadius: Double = 400
-    private let redactionMaskCornerRadius: CGFloat = 12
-    private let redactionBorderWidth: CGFloat = 2
     private let redactionCIContext = CIContext(options: [.cacheIntermediates: false])
     private var lastDisplaySurfaceBytes: Int64 = 0
     /// Shared colorspace, reused across BGRA conversions (one live CGImage per tick).
@@ -263,8 +262,14 @@ public actor CGWindowListCapture {
             | CGBitmapInfo.byteOrder32Little.rawValue
     )
     private static let bgraMaxDimension = 2560
+    private static let windowListUnavailableReason = "window-list-unavailable"
+    private let windowServer: WindowServerAccess
 
     // MARK: - Lifecycle
+
+    init(windowServer: WindowServerAccess = .live) {
+        self.windowServer = windowServer
+    }
 
     /// Start capturing frames with the given configuration
     /// - Parameters:
@@ -416,7 +421,11 @@ public actor CGWindowListCapture {
             contextByWindowID: exclusionResult.redactionContextByWindowID,
             redactionOrder: exclusionResult.redactionWindowOrder
         )
-        let visibleWindowContext = exclusionResult.visibleWindowContext
+        // Windows can move between classification and masking: a now-covered excluded window must not
+        // lend its title to a frame that is no longer marked redacted.
+        let visibleWindowContext = exclusionResult.visibleWindowContext.flatMap {
+            excludedIDs.contains($0.windowID) ? nil : $0
+        }
         let resolvedAppBundleID = redactionSummary?.appBundleID ?? visibleWindowContext?.appBundleID
         let resolvedAppName = redactionSummary?.appName ?? visibleWindowContext?.appName
         let resolvedWindowName = redactionSummary == nil ? visibleWindowContext?.windowName : nil
@@ -459,17 +468,17 @@ public actor CGWindowListCapture {
         }
 
         // Get all on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
+        let displayBounds = windowServer.displayBounds(displayID)
+        guard let windowList = windowServer.onScreenWindows(), !displayBounds.isEmpty else {
+            // Without windows there is no telling what is on screen, so "nothing excluded" is only a
+            // safe answer when no rule could have excluded anything.
             return ExclusionComputationResult(
                 excludedWindowIDs: excludedIDs,
                 redactedWindowIDs: redactedWindowIDs,
                 redactionContextByWindowID: redactionContextByWindowID,
                 redactionWindowOrder: redactionWindowOrder,
                 visibleWindowContext: visibleWindowContext,
-                captureBlockReason: captureBlockReason
+                captureBlockReason: hasExclusionRules(config) ? Self.windowListUnavailableReason : nil
             )
         }
 
@@ -489,7 +498,6 @@ public actor CGWindowListCapture {
         var privateCompanionCandidatesByPID: [pid_t: [(windowID: CGWindowID, bundleID: String?, ownerName: String)]] = [:]
         var seenWindowIDs = Set<CGWindowID>()
         let decisionTimestamp = Date()
-        let displayBounds = CGDisplayBounds(displayID)
 
         for windowInfo in windowList {
             guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
@@ -519,6 +527,7 @@ public actor CGWindowListCapture {
 
             if visibleWindowContext == nil {
                 visibleWindowContext = VisibleWindowContext(
+                    windowID: windowID,
                     appBundleID: bundleID,
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID),
                     windowName: normalizedWindowTitle(windowName)
@@ -536,7 +545,7 @@ public actor CGWindowListCapture {
 
             // Check 1: Excluded app bundle IDs (check by bundle ID from PID)
             if let bundleID, config.excludedAppBundleIDs.contains(bundleID) {
-                traceCapture("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))")
+                traceCapture("[Exclusion] Excluding app window \(windowID) (bundleID: \(bundleID))")
                 excludedIDs.insert(windowID)
                 redactedWindowIDs.insert(windowID)
                 if redactionContextByWindowID[windowID] == nil {
@@ -676,7 +685,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                traceCapture("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'")
+                traceCapture("[Redaction] Redacting window \(windowID) by title rule")
                 continue
             }
 
@@ -696,7 +705,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                traceCapture("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'")
+                traceCapture("[Redaction] Redacting window \(windowID) by URL rule text in title")
                 continue
             }
 
@@ -746,7 +755,7 @@ public actor CGWindowListCapture {
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                 )
             }
-            traceCapture("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'")
+            traceCapture("[Redaction] Redacting window \(windowID) by URL rule")
 
         }
 
@@ -834,6 +843,13 @@ public actor CGWindowListCapture {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
+    private func hasExclusionRules(_ config: CaptureConfig) -> Bool {
+        config.excludePrivateWindows
+            || !config.excludedAppBundleIDs.isEmpty
+            || !normalizedPatterns(config.redactWindowTitlePatterns).isEmpty
+            || !normalizedPatterns(config.redactBrowserURLPatterns).isEmpty
+    }
+
     private func normalizedPatterns(_ patterns: [String]) -> [String] {
         patterns
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -903,6 +919,10 @@ public actor CGWindowListCapture {
     private func logCapturePauseIfNeeded(reason: String) {
         guard lastCaptureBlockReason != reason else { return }
         lastCaptureBlockReason = reason
+        if reason == Self.windowListUnavailableReason {
+            Log.warning("[CapturePause] Dropping frames while the window list is unavailable: exclusion rules cannot be applied", category: .capture)
+            return
+        }
         traceCapture("[CapturePause] Skipping capture while screen state is blocked (\(reason))")
     }
 
@@ -970,17 +990,14 @@ public actor CGWindowListCapture {
     ) -> FilteredCaptureResult? {
         // If no exclusions, use simple display capture
         if excludedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
+            guard let image = windowServer.displayImage(displayID) else { return nil }
             return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
         }
 
-        // Get all on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
+        // Get all on-screen windows. Something is known to need hiding, so no geometry means no frame.
+        guard let windowList = windowServer.onScreenWindows(), !windowList.isEmpty else {
+            Log.warning("[Filtering] Dropping frame: window list unavailable with \(excludedWindowIDs.count) excluded windows", category: .capture)
+            return nil
         }
 
         if forceMasking {
@@ -1017,13 +1034,12 @@ public actor CGWindowListCapture {
             }
         }
 
-        // If we filtered everything, capture just desktop
+        // Every normal window is excluded, so there is nothing to composite: mask them instead
         if includedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
+            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
         }
 
-        let displayBounds = CGDisplayBounds(displayID)
+        let displayBounds = windowServer.displayBounds(displayID)
 
         traceCapture("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)")
         traceCapture("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)")
@@ -1094,13 +1110,14 @@ public actor CGWindowListCapture {
     /// Fallback capture method: capture full screen and mask out VISIBLE portions of excluded windows
     /// This avoids the CGWindowListCreateImageFromArray API which is unreliable on macOS 14+
     /// Only masks regions that are actually visible (not covered by other windows)
+    /// Returns nil (drop the frame) rather than an unmasked screenshot if any protection step fails
     private func captureWithMasking(
         displayID: CGWindowID,
         excludedWindowIDs: Set<CGWindowID>,
         windowList: [[String: Any]]
     ) -> FilteredCaptureResult? {
         // Capture the full screen first
-        guard let fullScreenImage = CGDisplayCreateImage(displayID) else {
+        guard let fullScreenImage = windowServer.displayImage(displayID) else {
             Log.error("[Masking] Failed to capture full screen", category: .capture)
             return nil
         }
@@ -1136,148 +1153,90 @@ public actor CGWindowListCapture {
             )
         }
 
-        let displayBounds = CGDisplayBounds(displayID)
-        let scale = CGFloat(fullScreenImage.width) / displayBounds.width
-
-        // Build ordered list of window bounds (front to back, as returned by CGWindowListCopyWindowInfo)
-        // Windows earlier in the list are in front of windows later in the list
-        var windowBoundsInOrder: [(windowID: CGWindowID, rect: CGRect, isExcluded: Bool)] = []
-
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID,
-                  let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
-                  let x = boundsDict["X"] as? CGFloat,
-                  let y = boundsDict["Y"] as? CGFloat,
-                  let width = boundsDict["Width"] as? CGFloat,
-                  let height = boundsDict["Height"] as? CGFloat else {
-                continue
-            }
-
-            // Only consider layer 0 windows (normal app windows)
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            guard layer == 0 else { continue }
-
-            // Convert to image coordinates and scale
-            let rect = CGRect(
-                x: (x - displayBounds.origin.x) * scale,
-                y: (y - displayBounds.origin.y) * scale,
-                width: width * scale,
-                height: height * scale
-            )
-
-            windowBoundsInOrder.append((windowID, rect, excludedWindowIDs.contains(windowID)))
-        }
-
-        // Calculate visible regions for each excluded window
-        // For each excluded window, subtract all windows that are in front of it
-        var visibleExcludedRegions: [(windowID: CGWindowID, rect: CGRect)] = []
-
-        for (index, window) in windowBoundsInOrder.enumerated() {
-            guard window.isExcluded else { continue }
-
-            // Start with the full window rect
-            var visibleRegions = [window.rect]
-
-            // Subtract all windows in front of this one (earlier in the list)
-            for frontIndex in 0..<index {
-                let frontWindow = windowBoundsInOrder[frontIndex]
-                visibleRegions = subtractRect(frontWindow.rect, from: visibleRegions)
-            }
-
-            // Add remaining visible regions to mask list
-            for region in visibleRegions where region.width > 1 && region.height > 1 {
-                visibleExcludedRegions.append((window.windowID, region))
-                traceCapture("[Masking] Visible region for window \(window.windowID): \(region)")
-            }
+        let displayBounds = windowServer.displayBounds(displayID)
+        guard !displayBounds.isEmpty,
+              let exposedRegions = exposedExcludedRegions(
+                  in: windowList,
+                  excludedWindowIDs: excludedWindowIDs,
+                  displayBounds: displayBounds
+              ) else {
+            Log.warning("[Masking] Dropping frame: excluded-window geometry is unavailable", category: .capture)
+            return nil
         }
 
         // If no visible regions to mask, return the full capture
-        if visibleExcludedRegions.isEmpty {
+        if exposedRegions.isEmpty {
             traceCapture("[Masking] Excluded windows are fully occluded, no masking needed")
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
-        // Create a new image with visible excluded regions blurred
-        let width = fullScreenImage.width
-        let height = fullScreenImage.height
-
-        guard let colorSpace = fullScreenImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            Log.error("[Masking] Failed to create graphics context", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        // Draw the full screen image
-        context.draw(fullScreenImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        let fullImageRect = CGRect(x: 0, y: 0, width: width, height: height)
-        guard let blurredImage = makeBlurredRedactionImage(from: fullScreenImage) else {
-            Log.error("[Masking] Failed to create blurred redaction image", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        var maskPaths: [CGPath] = []
-        for (_, rect) in visibleExcludedRegions {
-            // Flip Y coordinate for CGContext (origin is bottom-left)
-            let flippedRect = CGRect(
-                x: rect.origin.x,
-                y: CGFloat(height) - rect.origin.y - rect.height,
-                width: rect.width,
-                height: rect.height
+        let scale = CGFloat(fullScreenImage.width) / displayBounds.width
+        let pixelRegions = exposedRegions.map { region in
+            CGRect(
+                x: (region.rect.minX - displayBounds.minX) * scale,
+                y: (region.rect.minY - displayBounds.minY) * scale,
+                width: region.rect.width * scale,
+                height: region.rect.height * scale
             )
-
-            let strokeInset = redactionBorderWidth / 2
-            let blurRect = flippedRect.insetBy(dx: strokeInset, dy: strokeInset)
-            guard blurRect.width > 1, blurRect.height > 1 else { continue }
-
-            let maskPath = CGPath(
-                roundedRect: blurRect,
-                cornerWidth: redactionMaskCornerRadius,
-                cornerHeight: redactionMaskCornerRadius,
-                transform: nil
-            )
-            maskPaths.append(maskPath)
+        }
+        guard let maskedImage = ExcludedWindowMasker.mask(
+            fullScreenImage,
+            regions: pixelRegions,
+            blur: makeBlurredRedactionImage(from:)
+        ) else {
+            Log.warning("[Masking] Dropping frame: excluded windows could not be masked", category: .capture)
+            return nil
         }
 
-        if maskPaths.isEmpty {
-            traceCapture("[Masking] Visible regions were too small after insetting, skipping blur masking")
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
+        traceCapture("[Masking] Successfully masked \(exposedRegions.count) visible regions")
+        return FilteredCaptureResult(image: maskedImage, visibleExcludedWindowIDs: Set(exposedRegions.map(\.windowID)))
+    }
+
+    /// Parts of excluded windows that can show through, in global points. `windowList` is ordered front
+    /// to back. Returns nil when an excluded window's bounds cannot be read.
+    private func exposedExcludedRegions(
+        in windowList: [[String: Any]],
+        excludedWindowIDs: Set<CGWindowID>,
+        displayBounds: CGRect
+    ) -> [(windowID: CGWindowID, rect: CGRect)]? {
+        var coveringRects: [CGRect] = []
+        var exposedRegions: [(windowID: CGWindowID, rect: CGRect)] = []
+
+        for windowInfo in windowList {
+            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID,
+                  windowInfo[kCGWindowIsOnscreen as String] as? Bool != false else { continue }
+
+            let isExcluded = excludedWindowIDs.contains(windowID)
+            let alpha = windowInfo[kCGWindowAlpha as String] as? Double
+            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
+            // Only opaque normal windows hide what is behind them; an unknown alpha is not proof.
+            let coversWindowsBehind = layer == 0 && (alpha ?? 0) >= 1
+            guard coversWindowsBehind || (isExcluded && (alpha ?? 1) > 0) else { continue }
+
+            guard let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.minX.isFinite, bounds.minY.isFinite,
+                  bounds.width.isFinite, bounds.height.isFinite else {
+                if isExcluded { return nil }
+                continue
+            }
+
+            let onDisplay = bounds.intersection(displayBounds)
+            guard !onDisplay.isNull, !onDisplay.isEmpty else { continue }
+
+            if isExcluded {
+                var visibleRects = [onDisplay]
+                for coveringRect in coveringRects {
+                    visibleRects = subtractRect(coveringRect, from: visibleRects)
+                }
+                exposedRegions.append(contentsOf: visibleRects.map { (windowID: windowID, rect: $0) })
+            }
+            if coversWindowsBehind {
+                coveringRects.append(onDisplay)
+            }
         }
 
-        // Composite the blurred source once using a combined clip across all masked regions.
-        context.saveGState()
-        for maskPath in maskPaths {
-            context.addPath(maskPath)
-        }
-        context.clip()
-        context.draw(blurredImage, in: fullImageRect)
-        context.restoreGState()
-
-        context.saveGState()
-        context.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.35))
-        context.setLineWidth(redactionBorderWidth)
-        for maskPath in maskPaths {
-            context.addPath(maskPath)
-        }
-        context.strokePath()
-        context.restoreGState()
-
-        guard let maskedImage = context.makeImage() else {
-            Log.error("[Masking] Failed to create masked image", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        let visibleExcludedWindowIDs = Set(visibleExcludedRegions.map { $0.windowID })
-        traceCapture("[Masking] Successfully masked \(visibleExcludedRegions.count) visible regions")
-        return FilteredCaptureResult(image: maskedImage, visibleExcludedWindowIDs: visibleExcludedWindowIDs)
+        return exposedRegions
     }
 
     private func makeBlurredRedactionImage(from image: CGImage) -> CGImage? {
