@@ -156,21 +156,30 @@ public actor WALManager {
         )
     }
 
+    /// UTF-8 bytes that fit a record's 16-bit length field. Text past the limit (a page with a huge
+    /// `data:` URL, say) is cut rather than failing the write, which would cost the user the frame
+    /// and look like a broken writer to the recording pipeline.
+    private static func walMetadataBytes(_ text: String) -> Data {
+        var bytes = Data(text.utf8.prefix(Int(UInt16.max)))
+        // The cut can land inside a multi-byte character; drop its leftover bytes.
+        while !bytes.isEmpty, String(data: bytes, encoding: .utf8) == nil { bytes.removeLast() }
+        return bytes
+    }
+
     /// Append a frame to the WAL
     public func appendFrame(_ frame: CapturedFrame, to session: inout WALSession) async throws {
         let strings = [
             frame.metadata.appBundleID, frame.metadata.appName,
             frame.metadata.windowName, frame.metadata.browserURL
-        ].map { Data(($0 ?? "").utf8) }
+        ].map { Self.walMetadataBytes($0 ?? "") }
         guard frame.width > 0, frame.height > 0,
             frame.timestamp.timeIntervalSince1970.isFinite,
             frame.width <= Int(UInt32.max), frame.height <= Int(UInt32.max),
             frame.bytesPerRow >= frame.width * 4,
             frame.bytesPerRow <= Self.maximumFrameBytes / frame.height,
-            frame.imageData.count == frame.bytesPerRow * frame.height,
-            strings.allSatisfy({ $0.count <= Int(UInt16.max) })
+            frame.imageData.count == frame.bytesPerRow * frame.height
         else {
-            throw StorageError.fileWriteFailed(path: session.framesURL.path, underlying: "Invalid WAL frame dimensions or metadata")
+            throw StorageError.fileWriteFailed(path: session.framesURL.path, underlying: "Invalid WAL frame dimensions")
         }
 
         // This actor serializes codec work. The streaming encoder has a fixed output

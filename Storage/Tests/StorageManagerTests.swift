@@ -1142,6 +1142,34 @@ final class StorageManagerTests: XCTestCase {
         }
     }
 
+    func testWALKeepsFrameWhosePageAddressIsTooLongForTheRecord() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 402))
+        let base = try makeWALScreenshotFrame()
+        // Two-byte characters after an odd-length prefix, so the 65,535-byte limit splits one.
+        let longURL = "data:text/html," + "x" + String(repeating: "é", count: 70_000)
+        let frame = CapturedFrame(
+            timestamp: base.timestamp,
+            imageData: base.imageData,
+            width: base.width,
+            height: base.height,
+            bytesPerRow: base.bytesPerRow,
+            metadata: FrameMetadata(appBundleID: "com.example.browser", browserURL: longURL, displayID: 1)
+        )
+
+        try await manager.appendFrame(frame, to: &session)
+        try await manager.appendFrame(base, to: &session)
+
+        let frames = try await manager.readFrames(from: session)
+        XCTAssertEqual(frames.map(\.imageData), [base.imageData, base.imageData])
+        let storedURL = try XCTUnwrap(frames.first?.metadata.browserURL)
+        XCTAssertTrue(longURL.hasPrefix(storedURL))
+        XCTAssertGreaterThan(storedURL.utf8.count, 65_530)
+        XCTAssertEqual(frames.last?.metadata, base.metadata)
+    }
+
     /// Bytes captured from the WALManager that shipped before the compressed V2 records
     /// (two 4x3 frames, their frame-ID map and the metadata sidecar), not re-created here.
     func testWALSessionWrittenByPreviousVersionIsReadAndRecovered() async throws {
