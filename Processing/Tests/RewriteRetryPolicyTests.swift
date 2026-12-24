@@ -3,6 +3,7 @@ import Foundation
 import CoreGraphics
 import Shared
 import Database
+import SQLCipher
 @testable import Processing
 
 private actor RewriteRetryNoopSearch: SearchProtocol {
@@ -367,6 +368,40 @@ final class RewriteRetryPolicyTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200), clock: .continuous)
         let finalRewriteAttemptCount = await storage.appliedRewriteAttemptCount()
         XCTAssertEqual(finalRewriteAttemptCount, 2)
+    }
+
+    func testDatabaseReadFailureDoesNotAuthorizeFrameDeletion() async throws {
+        let fixture = try await insertFrameFixture()
+        let error = StorageError.fileReadFailed(path: "segments/1700000000000", underlying: "Frame index 5 out of range (0..<1)")
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+
+        let deletableWhenReadable = await queue.verifyFrameIsUnrecoverable(frameID: fixture.frameID.value, error: error)
+        XCTAssertTrue(deletableWhenReadable)
+
+        sqlite3_set_authorizer(db, { _, action, table, _, _, _ in
+            if action == SQLITE_READ, let table, String(cString: table) == "video" { return SQLITE_DENY }
+            return SQLITE_OK
+        }, nil)
+        let frameIsStillReadable = try await database.getFrame(id: fixture.frameID) != nil
+        let deletableWhenUnreadable = await queue.verifyFrameIsUnrecoverable(frameID: fixture.frameID.value, error: error)
+        sqlite3_set_authorizer(db, nil, nil)
+
+        XCTAssertTrue(frameIsStillReadable, "Only the video lookup may fail, or this test proves nothing")
+        XCTAssertFalse(deletableWhenUnreadable)
+    }
+
+    func testInterruptedVideoLookupThrowsInsteadOfReportingAMissingVideo() async throws {
+        let fixture = try await insertFrameFixture()
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+
+        sqlite3_progress_handler(db, 1, { _ in 1 }, nil) // every step now fails with SQLITE_INTERRUPT
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        do {
+            _ = try await database.getVideoSegment(id: fixture.videoID)
+            XCTFail("A failed read must not look like a missing row")
+        } catch is DatabaseError {}
     }
 
     func testDeferredRewriteForActiveVideoRedrainsAfterCurrentRewriteFinishes() async throws {

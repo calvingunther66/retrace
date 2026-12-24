@@ -350,6 +350,7 @@ retrace/
 │       ├── MasterKeyManagerTests.swift
 │       ├── ServiceContainerRewindCutoffTests.swift # Rewind cutoff defaults and latest-frame probe coverage
 │       ├── TestLogger.swift
+│       ├── RecordingRecoveryTests.swift # Real pipeline, storage and DB: failed inserts, storage outages, bad frames, stop/timeline during an outage
 │       ├── TimelineStillDiskWriterTests.swift
 │       └── UnexpectedRecordingStopHeuristicTests.swift # Unexpected-stop watchdog heuristic coverage
 │

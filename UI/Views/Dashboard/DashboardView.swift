@@ -377,6 +377,7 @@ public struct DashboardView: View {
             || launchOnLoginReminderManager.shouldShowReminder
             || crashRecoveryBannerModel.state != nil
             || viewModel.unexpectedRecordingStop != nil
+            || viewModel.isRecordingInterrupted
             || viewModel.storageHealthBanner != nil
             || viewModel.ocrDegraded
             || viewModel.recentWALFailureCrash != nil
@@ -465,6 +466,10 @@ public struct DashboardView: View {
                                 crashRecoveryBannerModel.dismiss()
                             }
                         )
+                    }
+
+                    if viewModel.isRecordingInterrupted {
+                        RecordingInterruptedBanner()
                     }
 
                     if let unexpectedRecordingStop = viewModel.unexpectedRecordingStop {
@@ -1140,7 +1145,11 @@ public struct DashboardView: View {
                         .transition(.opacity)
                 } else {
                     Circle()
-                        .fill(viewModel.isRecording ? Color.retraceCritical : Color.retraceMuted)
+                        .fill(
+                            viewModel.isRecordingInterrupted
+                                ? Color.retraceWarningText
+                                : (viewModel.isRecording ? Color.retraceCritical : Color.retraceMuted)
+                        )
                         .frame(width: 6, height: 6)
                         .transition(.opacity)
                 }
@@ -1177,7 +1186,8 @@ public struct DashboardView: View {
 
     private var recordingIndicatorLabel: String {
         if viewModel.isRecording {
-            return isHoveringRecordingIndicator ? "Pause" : "Recording"
+            if isHoveringRecordingIndicator { return "Pause" }
+            return viewModel.isRecordingInterrupted ? "Retrying" : "Recording"
         } else if let seconds = viewModel.recordingPauseRemainingSeconds {
             return isHoveringRecordingIndicator ? "Start Rec." : formatPauseCountdown(seconds)
         } else if viewModel.isRecordingPaused {
@@ -2308,6 +2318,32 @@ private struct WALFailureCrashBanner: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(Color.retraceWarningBg)
+        .clipShape(RoundedRectangle(cornerRadius: .radiusSm, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
+                .stroke(Color.retraceBorder, lineWidth: 1)
+        )
+    }
+}
+
+/// Shown while recording is on but frames cannot be saved. It clears itself once a frame is saved.
+private struct RecordingInterruptedBanner: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            RetraceSymbol("arrow.triangle.2.circlepath", size: 17, weight: .semibold)
+                .foregroundColor(.retraceWarningText)
+
+            Text("Retrace can't save recordings right now. It keeps trying and will continue on its own.")
+                .font(.retraceCaption)
+                .foregroundColor(.retraceInk)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+
+            Spacer(minLength: 12)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
