@@ -20,6 +20,7 @@ Storage/
 │   └── AudioSegmentWriter.swift  # Sentence-level M4A writer; dormant (only referenced from commented-out ServiceContainer lines and Processing/Audio)
 ├── FileManager/
 │   ├── DirectoryManager.swift    # chunks/YYYYMM/DD/<id> layout, temp dir, segment file listing
+│   ├── TemporaryVideoLink.swift  # Scoped .mp4 symlink for AVAssetReader; removed on success and error
 │   └── StorageHealthMonitor.swift # Volume mount/eject, free space, I/O latency, keep-alive notifications
 ├── VideoEncoder/
 │   ├── HEVCEncoder.swift         # AVAssetWriter HEVC encoder, fragmented MP4, tuning + hardware check
@@ -31,6 +32,7 @@ Storage/
     ├── DirectoryManagerTests.swift
     ├── HEVCEncoderTests.swift
     ├── StorageManagerTests.swift
+    ├── TemporaryVideoLinkTests.swift # Link lifecycle, incl. no links left behind by real reads/rewrites
     └── TestLogger.swift
 ```
 
@@ -76,7 +78,7 @@ Location: `AppPaths.storageRoot` (default `~/Library/Application Support/Retrace
 `IncrementalSegmentWriter` writes each raw frame to the WAL (`WALManager`) before encoding, so a crash loses at most the in-flight frame. `RecoveryManager` runs on startup: it replays orphaned WAL sessions into video, checks video validity (`isVideoValid`) and discards unfinalised database video rows, and quarantines unreadable WAL data (`quarantined_segment_*` is discardable, `retained_segment_*` is kept). If the WAL directory is unusable `WALManager` throws `StorageError.walUnavailable` and `StorageManager` writes an emergency diagnostics report.
 
 ### 3. Reading frames
-`readFrame` opens the segment with `AVAssetImageGenerator` (via a temp `.mp4` symlink because segment files have no extension). Generators are cached per segment and evicted by `GeneratorCachePolicy`. Segments still being written are read from the WAL (`readFrameFromWAL`).
+`readFrame` opens the segment with `AVAssetImageGenerator` (via a temp `.mp4` symlink because segment files have no extension). Generators are cached per segment and evicted by `GeneratorCachePolicy`, which removes their link. `AVAssetReader` paths (decode, count, validity, rewrite) use `TemporaryVideoLink` with a `defer` so no link outlives the read. Segments still being written are read from the WAL (`readFrameFromWAL`).
 
 ### 4. Disk and volume health
 `StorageHealthMonitor.shared` posts `storageLow` (<5GB), `storageCriticalLow` (<1GB), `storageHealthy`, `storageSlowIO` (>500ms), `storageInaccessible` and `storageVolumeMounted` notifications. It is the module's fail-safe against full or vanished volumes; do not add silent fallbacks around it.

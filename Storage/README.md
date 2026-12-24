@@ -27,6 +27,7 @@ Storage/
 ├── Audio/AudioSegmentWriter.swift     # dormant
 ├── FileManager/
 │   ├── DirectoryManager.swift
+│   ├── TemporaryVideoLink.swift       # scoped .mp4 symlinks for AVAssetReader
 │   └── StorageHealthMonitor.swift
 ├── VideoEncoder/
 │   ├── HEVCEncoder.swift
@@ -38,6 +39,7 @@ Storage/
     ├── DirectoryManagerTests.swift
     ├── HEVCEncoderTests.swift
     ├── StorageManagerTests.swift
+    ├── TemporaryVideoLinkTests.swift
     └── TestLogger.swift
 ```
 
