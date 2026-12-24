@@ -2,6 +2,70 @@ import XCTest
 @testable import Capture
 
 final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
+    /// Runs the production AppleScript handler; it talks to no app, so no Automation prompt.
+    @MainActor
+    private func selectWindowURL(_ arguments: String) throws -> String? {
+        let script = try XCTUnwrap(NSAppleScript(
+            source: BrowserURLExtractor.activeTabSelectionHandler + "\nreturn selectWindowURL(\(arguments))"
+        ))
+        var error: NSDictionary?
+        let result = script.executeAndReturnError(&error)
+        XCTAssertNil(error)
+        return result.stringValue
+    }
+
+    @MainActor
+    func testActiveTabSelectionReturnsTheTitledWindowNotTheFrontOne() throws {
+        XCTAssertEqual(
+            try selectWindowURL(#"{"News", "Payroll"}, {"https://news.example", "https://bank.example"}, "payroll", false"#),
+            "https://bank.example"
+        )
+        // One browser window: the on-screen window can only be that one.
+        XCTAssertEqual(
+            try selectWindowURL(#"{"Loading"}, {"https://bank.example"}, "Payroll", false"#),
+            "https://bank.example"
+        )
+    }
+
+    @MainActor
+    func testActiveTabSelectionReportsOnlyCandidatesWhenTheWindowIsUncertain() throws {
+        let duplicateTitles = try selectWindowURL(
+            #"{"Inbox", "Inbox", "News"}, {"https://a.example", "https://b.example", "https://news.example"}, "Inbox", false"#
+        )
+        XCTAssertEqual(
+            BrowserURLExtractor.strictMismatchCandidateURLs(from: duplicateTitles),
+            ["https://a.example", "https://b.example"]
+        )
+
+        let unknownTitle = try selectWindowURL(
+            #"{"Inbox", "News"}, {"https://a.example", "https://news.example"}, "Payroll", false"#
+        )
+        XCTAssertEqual(
+            BrowserURLExtractor.strictMismatchCandidateURLs(from: unknownTitle),
+            ["https://a.example", "https://news.example"]
+        )
+
+        // The titled window's URL could not be read: do not answer with another window's.
+        let unreadableURL = try selectWindowURL(
+            #"{"Payroll", "News"}, {"", "https://news.example"}, "Payroll", false"#
+        )
+        XCTAssertEqual(unreadableURL, "__STRICT_TITLE_MISMATCH__")
+
+        XCTAssertEqual(BrowserURLExtractor.strictMismatchCandidateURLs(from: "https://a.example"), [])
+    }
+
+    @MainActor
+    func testActiveTabSelectionForAppShimsAcceptsATitleSuffixButNotAnUnrelatedHostWindow() throws {
+        XCTAssertEqual(
+            try selectWindowURL(#"{"News", "Weekly plan"}, {"https://news.example", "https://docs.example/plan"}, "Docs - Weekly plan", true"#),
+            "https://docs.example/plan"
+        )
+        XCTAssertEqual(
+            try selectWindowURL(#"{"News"}, {"https://news.example"}, "Docs - Weekly plan", true"#),
+            "__STRICT_TITLE_MISMATCH__"
+        )
+    }
+
 
     actor RunnerProbe {
         private var callCount = 0

@@ -1311,10 +1311,16 @@ public actor CaptureManager: CaptureProtocol {
             guard let capturedBundleID = frame.metadata.appBundleID else { return true }
             return BrowserURLExtractor.isBrowser(capturedBundleID) || capturedBundleID == "com.apple.finder"
         }()
-        let frontmostMetadata = await appInfoProvider.getFrontmostAppInfo(
+        let lookupMetadata = await appInfoProvider.getFrontmostAppInfo(
             includeBrowserURL: shouldLookupBrowserURL,
             preferredDisplayID: preferredDisplayID
         )
+        // The user can switch apps between the capture and this lookup. Leave missing fields empty
+        // rather than borrowing another app's title or URL.
+        let frontmostMetadata = frame.metadata.appBundleID == nil ||
+            frame.metadata.appBundleID == lookupMetadata.appBundleID
+            ? lookupMetadata
+            : FrameMetadata(displayID: frame.metadata.displayID)
         let redactionReason = frame.metadata.redactionReason
         let preservedDisplayID = frame.metadata.displayID != 0 ? frame.metadata.displayID : frontmostMetadata.displayID
         let captureTrigger = frame.metadata.captureTrigger ?? Self.storedCaptureTrigger(for: trigger)

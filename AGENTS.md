@@ -275,7 +275,7 @@ retrace/
 ├── Capture/                     # CGWindowList one-shot capture + priority scheduler (no ScreenCaptureKit stream)
 │   ├── AGENTS.md
 │   ├── CaptureManager.swift     # Priority scheduler (interval p1 / window change p2 / click p3), dedup pipeline
-│   ├── ScreenCapture/           # CGWindowListCapture, Display/DisplaySwitch/MouseClick/Permission/ScreenLock monitors, PrivateWindowDetector, ExclusionPatternMatcher
+│   ├── ScreenCapture/           # CGWindowListCapture, Display/DisplaySwitch/MouseClick/Permission/ScreenLock monitors, PrivateWindowDetector, ExclusionPatternMatcher, ExcludedWindowMasker (drops the frame if masking fails), WindowServerAccess
 │   ├── Input/                   # Input event logging: aggregator, listen-only tap monitor, AX/display context provider, fail-closed privacy policy (off by default)
 │   ├── Audio/                   # Audio capture (dormant: built but not wired into ServiceContainer)
 │   ├── Deduplication/           # Sampled-pixel FrameDeduplicator (PerceptualHash.swift dHash is unreferenced)

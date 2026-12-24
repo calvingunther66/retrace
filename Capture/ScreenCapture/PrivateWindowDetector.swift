@@ -381,7 +381,7 @@ struct PrivateWindowDetector {
         let roleDesc = getAXAttribute(element, kAXRoleDescriptionAttribute as CFString) as? String
         let description = getAXAttribute(element, kAXDescriptionAttribute as CFString) as? String
 
-        Log.debug("[ChromiumPrivate] Checking window '\(title)' - subrole: \(subrole ?? "nil"), roleDesc: \(roleDesc ?? "nil"), desc: \(description ?? "nil")", category: .capture)
+        Log.debug("[ChromiumPrivate] Checking window (titleLength=\(title.count)) - subrole: \(subrole ?? "nil"), roleDesc: \(roleDesc ?? "nil"), descLength: \(description?.count ?? 0)", category: .capture)
 
         // Check AXSubrole - Chromium sets different subroles for incognito windows
         if let subrole = subrole {
@@ -404,7 +404,7 @@ struct PrivateWindowDetector {
         if let description = description {
             if description.lowercased().contains("incognito") ||
                description.lowercased().contains("private") {
-                Log.info("[ChromiumPrivate] MATCH via description: \(description)", category: .capture)
+                Log.info("[ChromiumPrivate] MATCH via description", category: .capture)
                 return true
             }
         }
@@ -420,11 +420,11 @@ struct PrivateWindowDetector {
            lowercaseTitle.contains("(inprivate)") ||
            lowercaseTitle.contains("(private)") ||
            lowercaseTitle.contains("private window") {
-            Log.info("[ChromiumPrivate] MATCH via title: \(title)", category: .capture)
+            Log.info("[ChromiumPrivate] MATCH via title", category: .capture)
             return true
         }
 
-        Log.debug("[ChromiumPrivate] NO MATCH for '\(title)'", category: .capture)
+        Log.debug("[ChromiumPrivate] NO MATCH", category: .capture)
         return false
     }
 
@@ -433,7 +433,7 @@ struct PrivateWindowDetector {
         let title = getAXAttribute(element, kAXTitleAttribute as CFString) as? String
         let description = getAXAttribute(element, kAXDescriptionAttribute as CFString) as? String
 
-        Log.debug("[SafariPrivate] Checking window '\(title ?? "(no title)")' - desc: \(description ?? "nil")", category: .capture)
+        Log.debug("[SafariPrivate] Checking window (titleLength=\(title?.count ?? 0)) - descLength: \(description?.count ?? 0)", category: .capture)
 
         // Check for private browsing attribute (Safari-specific)
         if let isPrivate = getAXAttribute(element, "AXIsPrivateBrowsing" as CFString) as? Bool {
@@ -449,7 +449,7 @@ struct PrivateWindowDetector {
                lowercaseTitle.hasSuffix(" - private") ||
                lowercaseTitle.contains(" — private") ||
                lowercaseTitle.contains(" - private") {
-                Log.info("[SafariPrivate] MATCH via title: \(title)", category: .capture)
+                Log.info("[SafariPrivate] MATCH via title", category: .capture)
                 return true
             }
         }
@@ -460,12 +460,12 @@ struct PrivateWindowDetector {
             let lowercaseDesc = description.lowercased()
             if lowercaseDesc.contains("private browsing") ||
                lowercaseDesc.hasSuffix(" private") {
-                Log.info("[SafariPrivate] MATCH via description: \(description)", category: .capture)
+                Log.info("[SafariPrivate] MATCH via description", category: .capture)
                 return true
             }
         }
 
-        Log.debug("[SafariPrivate] NO MATCH for '\(title ?? "(no title)")'", category: .capture)
+        Log.debug("[SafariPrivate] NO MATCH", category: .capture)
         return false
     }
 
