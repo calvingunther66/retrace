@@ -38,6 +38,7 @@ Processing/
     ├── DeferredRequeueBoundTests.swift      # Bounded WAL-source deferral (never-readable source fails instead of spinning)
     ├── ExtractRequestInstrumentationTests.swift # Region tail aggregation and coordinator helper coverage
     ├── InPageURLMetadataResolutionTests.swift # In-page URL metadata retry and rewrite scheduling regression coverage
+    ├── MemoryLedgerPendingWriteBoundTests.swift # Ledger backlog cap: saturation, awaited removals, ordered writes never dropped
     ├── OCRMemoryBackpressurePolicyTests.swift # OCR memory backpressure threshold/default coverage
     ├── PhraseLevelRedactionTests.swift        # Manual + automatic OCR phrase-level redaction coverage
     ├── VisionOCRWarmUpTests.swift             # Warm-up gate single-flight/reset semantics + breaker trip
@@ -344,6 +345,10 @@ bounded, storage-backed, and keyed by lightweight identifiers rather than in-mem
 mix cached text between frames. Anything new that reads or clears that state must go through
 `beginFrameExtraction()`/`endFrameExtraction()`. The wait must not throw on cancellation: the queue
 counts any error from `extractText` as a failed attempt.
+
+`MemoryLedger` (in `Shared/Logging.swift`) refuses fire-and-forget writes (`set`, `setProcessSnapshot`,
+`emitSummary`) once 256 are pending. Code that reads the ledger straight after writing must use the
+awaited `...Ordered` variants, which are never dropped; `remove` is async and waits for room.
 
 ### 5. Handling Different Image Formats
 
