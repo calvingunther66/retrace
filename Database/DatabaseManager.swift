@@ -283,6 +283,10 @@ public actor DatabaseManager: DatabaseProtocol {
     private let storageRootPath: String
     private let inMemorySharedConnection: SharedSQLiteConnection?
     private var isInitialized = false
+    private let safety: DatabaseSafetyConfiguration
+    /// Metric events produced before the `daily_metrics` table is guaranteed to exist (pre-migration
+    /// backup outcomes); flushed once migrations have run.
+    private var pendingMetricEvents: [(type: DailyMetricsQueries.MetricType, timestamp: Date, metadata: String?)] = []
     private var dbActorOperationSequence: UInt64 = 0
     private var dbActorOperationStack: [(id: UInt64, name: String, startedAt: CFAbsoluteTime)] = []
     private static let dbActorSlowHoldWarningMs: Double = 200
@@ -369,7 +373,12 @@ public actor DatabaseManager: DatabaseProtocol {
 
     // MARK: - Initialization
 
-    public init(databasePath: String, storageRootPath: String = AppPaths.expandedStorageRoot) {
+    public init(
+        databasePath: String,
+        storageRootPath: String = AppPaths.expandedStorageRoot,
+        safety: DatabaseSafetyConfiguration = .default
+    ) {
+        self.safety = safety
         if Self.isInMemoryDatabasePath(databasePath) {
             let sharedConnection = SharedSQLiteConnection()
             self.readConnectionPool = SQLiteReadConnectionPool(
@@ -393,6 +402,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Convenience initializer for in-memory database (testing)
     public init() {
+        self.safety = .inert
         let sharedConnection = SharedSQLiteConnection()
         self.readConnectionPool = SQLiteReadConnectionPool(
             label: "retrace",
@@ -453,8 +463,29 @@ public actor DatabaseManager: DatabaseProtocol {
         SQLiteRuntimeDiagnostics.log(label: "DatabaseManager/open", db: db)
 
         // Set encryption key (SQLCipher) if encryption is enabled and not in-memory
+        var appliedKeyHex: String?
         if !isInMemory {
-            try await setEncryptionKey()
+            appliedKeyHex = try await setEncryptionKey()
+        }
+
+        // Newer-schema guard. Runs BEFORE executePragmas() because `journal_mode=WAL` is persisted in the
+        // file header: a database we are about to refuse must not be touched, not even by a pragma.
+        let schemaInspection: SchemaInspection
+        do {
+            schemaInspection = try MigrationRunner.checkSchemaCompatibility(db: db!)
+        } catch {
+            if error is DatabaseSchemaError {
+                Log.critical(
+                    "[DatabaseManager] Refusing to open \(expandedPath): \(error.localizedDescription)",
+                    category: .database
+                )
+                // Drop the handle so nothing (a later close() checkpoint, the read pool) operates on a
+                // database we decided not to open.
+                sqlite3_close_v2(db)
+                db = nil
+                inMemorySharedConnection?.setConnection(nil)
+            }
+            throw error
         }
 
         // Enable foreign keys and WAL mode
@@ -466,11 +497,22 @@ public actor DatabaseManager: DatabaseProtocol {
         try verifyFTS5RuntimeSupport()
         Log.debug("[DatabaseManager] FTS5 runtime support verified", category: .database)
 
+        // Pre-migration safety copy. Must run before migrations AND before the post-open mutations below
+        // (ensureInPageURLSchema, offsetAutoincrementFromRewind) so the backup is the pre-upgrade state.
+        if !isInMemory {
+            await takePreMigrationBackupIfNeeded(
+                inspection: schemaInspection,
+                databaseURL: URL(fileURLWithPath: expandedPath),
+                keyHex: appliedKeyHex
+            )
+        }
+
         // Run migrations
         Log.debug("[DatabaseManager] Running migrations...", category: .database)
         let migrationRunner = MigrationRunner(db: db!)
         try await migrationRunner.runMigrations()
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
+        flushPendingMetricEvents()
 
         try FrameQueries.ensureInPageURLSchema(db: db!)
         Log.debug("[DatabaseManager] In-page URL schema verified", category: .database)
@@ -600,6 +642,89 @@ public actor DatabaseManager: DatabaseProtocol {
     public func insertFrame(_ frame: FrameReference) async throws -> Int64 {
         try withTracedDatabaseOperation("insert_frame") { db in
             try FrameQueries.insert(db: db, frame: frame)
+        }
+    }
+
+    // MARK: - Input Events (V24)
+    //
+    // Concrete-only (not on DatabaseProtocol): input logging is an App-layer feature and the
+    // resolver's UPDATEs must run on this actor's write connection, not the query_only read pool.
+
+    /// Persist a batch of input events in one transaction. Returns the new row ids.
+    @discardableResult
+    public func insertInputEvents(_ events: [InputEvent]) async throws -> [Int64] {
+        try withTracedDatabaseOperation("insert_input_events") { db in
+            try InputEventQueries.insertBatch(db: db, events: events)
+        }
+    }
+
+    /// Pair pending events with the frames around them (see `InputEventQueries.resolveLinks`).
+    public func resolveInputEventLinks(
+        nowMs: Int64,
+        minAgeMs: Int64 = 5_000,
+        giveUpAfterMs: Int64 = 30_000,
+        limit: Int = 200
+    ) async throws -> InputEventLinkSummary {
+        try withTracedDatabaseOperation("resolve_input_event_links") { db in
+            try InputEventQueries.resolveLinks(
+                db: db,
+                nowMs: nowMs,
+                minAgeMs: minAgeMs,
+                giveUpAfterMs: giveUpAfterMs,
+                limit: limit
+            )
+        }
+    }
+
+    /// Export-gating facts for a set of frames (redaction, processing/rewrite state, display, video, segment).
+    public func getInputExportFrameInfo(frameIDs: [Int64]) async throws -> [Int64: InputExportFrameInfo] {
+        try withTracedDatabaseOperation("get_input_export_frame_info") { db in
+            try InputEventQueries.exportFrameInfo(db: db, frameIDs: frameIDs)
+        }
+    }
+
+    /// Late-arriving forced-capture correlation for a click that was already stored.
+    @discardableResult
+    public func setInputEventDownFrameTimestamp(eventTsMs: Int64, frameTsMs: Int64) async throws -> Bool {
+        try withTracedDatabaseOperation("set_input_event_down_frame") { db in
+            try InputEventQueries.setDownFrameTimestamp(db: db, eventTsMs: eventTsMs, frameTsMs: frameTsMs)
+        }
+    }
+
+    public func getInputEvents(
+        sinceMs: Int64,
+        untilMs: Int64,
+        kinds: [InputEventKind]? = nil,
+        afterID: Int64 = 0,
+        limit: Int = 500
+    ) async throws -> [InputEvent] {
+        try withTracedDatabaseOperation("get_input_events") { db in
+            try InputEventQueries.fetchRange(
+                db: db,
+                sinceMs: sinceMs,
+                untilMs: untilMs,
+                kinds: kinds,
+                afterID: afterID,
+                limit: limit
+            )
+        }
+    }
+
+    public func getInputEventAXElements(eventID: Int64) async throws -> [InputAXElement] {
+        try withTracedDatabaseOperation("get_input_event_ax") { db in
+            try InputEventQueries.fetchAXElements(db: db, eventID: eventID)
+        }
+    }
+
+    /// Delete events older than `cutoff` (batched). Returns rows deleted.
+    @discardableResult
+    public func deleteInputEvents(olderThan cutoff: Date, limit: Int = 500) async throws -> Int {
+        try withTracedDatabaseOperation("delete_input_events") { db in
+            try InputEventQueries.deleteOlderThan(
+                db: db,
+                cutoffMs: Schema.dateToTimestamp(cutoff),
+                limit: limit
+            )
         }
     }
 
@@ -3821,6 +3946,23 @@ public actor DatabaseManager: DatabaseProtocol {
         )
     }
 
+    public func recordFrameEntities(
+        frameId: Int64,
+        timestamp: Date,
+        entities: [(entityType: String, normalizedValue: String, displayName: String)]
+    ) async throws -> [MemoryEntity] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let tsMs = Schema.dateToTimestamp(timestamp)
+        return try CognitiveMemoryQueries.recordFrameEntitiesBatch(
+            db: db,
+            frameId: frameId,
+            timestampMs: tsMs,
+            entities: entities
+        )
+    }
+
     public func getAssociatedEntities(sourceEntityId: Int64, limit: Int = 20) async throws -> [(entity: MemoryEntity, weight: Double)] {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
@@ -3942,6 +4084,85 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         Log.info("[DatabaseManager] Database statistics analyzed successfully", category: .database)
+    }
+
+    // MARK: - Pre-Migration Backup & Internal Metrics
+
+    private func takePreMigrationBackupIfNeeded(
+        inspection: SchemaInspection,
+        databaseURL: URL,
+        keyHex: String?
+    ) async {
+        let fromVersion = inspection.currentVersion
+        let toVersion = MigrationRunner.latestKnownVersion
+        // Nothing to protect on a fresh database, and nothing to do when already current.
+        guard safety.preMigrationBackup.isEnabled, fromVersion >= 1, toVersion > fromVersion, let db else { return }
+
+        Log.info("[DatabaseManager] \(toVersion - fromVersion) migration(s) pending (v\(fromVersion) -> v\(toVersion)); taking pre-migration backup", category: .database)
+        let outcome = await PreMigrationBackup.run(
+            source: db,
+            databaseURL: databaseURL,
+            keyHex: keyHex,
+            fromVersion: fromVersion,
+            toVersion: toVersion,
+            configuration: safety.preMigrationBackup
+        )
+
+        switch outcome {
+        case .created(let url, let bytes, let durationMs, let pruned):
+            Log.info("[DatabaseManager] Pre-migration backup created: \(url.lastPathComponent) (\(bytes) bytes, \(Int(durationMs))ms, pruned \(pruned))", category: .database)
+            queueMetricEvent(.dbBackupCreated, [
+                "fromVersion": fromVersion, "toVersion": toVersion,
+                "bytes": bytes, "ms": Int(durationMs), "pruned": pruned
+            ])
+        case .skippedInsufficientDisk(let required, let available):
+            Log.warning("[DatabaseManager] Pre-migration backup skipped: need \(required) bytes free, have \(available)", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "low_disk", "fromVersion": fromVersion, "toVersion": toVersion,
+                "requiredBytes": required, "availableBytes": available
+            ])
+        case .skippedUnknownFreeSpace:
+            Log.warning("[DatabaseManager] Pre-migration backup skipped: could not determine free disk space", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "unknown_free_space", "fromVersion": fromVersion, "toVersion": toVersion
+            ])
+        case .failed(let reason):
+            Log.error("[DatabaseManager] Pre-migration backup failed (continuing with migration): \(reason)", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "failed", "fromVersion": fromVersion, "toVersion": toVersion, "error": reason
+            ])
+        }
+    }
+
+    /// Queue a metric emitted before the `daily_metrics` table is known to exist.
+    private func queueMetricEvent(_ type: DailyMetricsQueries.MetricType, _ payload: [String: Any]) {
+        pendingMetricEvents.append((type, Date(), Self.metricJSON(payload)))
+    }
+
+    private func flushPendingMetricEvents() {
+        guard let db, !pendingMetricEvents.isEmpty else { return }
+        let events = pendingMetricEvents
+        pendingMetricEvents.removeAll()
+        for event in events {
+            // Best effort: a metric must never fail database initialization.
+            try? DailyMetricsQueries.recordEvent(
+                db: db, metricType: event.type, timestamp: event.timestamp, metadata: event.metadata
+            )
+        }
+    }
+
+    /// Best-effort metric write from background maintenance work.
+    private func recordInternalMetric(_ type: DailyMetricsQueries.MetricType, _ payload: [String: Any]) {
+        guard let db else { return }
+        try? DailyMetricsQueries.recordEvent(db: db, metricType: type, metadata: Self.metricJSON(payload))
+    }
+
+    private nonisolated static func metricJSON(_ payload: [String: Any]) -> String? {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - Private Helpers
@@ -4111,7 +4332,8 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Set encryption key for database using SQLCipher PRAGMA key
     /// NOTE: This requires SQLCipher to be compiled into the SQLite3 library
-    private func setEncryptionKey() async throws {
+    @discardableResult
+    private func setEncryptionKey() async throws -> String? {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
@@ -4125,7 +4347,7 @@ public actor DatabaseManager: DatabaseProtocol {
         // SQLCipher will operate as regular SQLite when no key is provided on a new/plaintext database.
         if !encryptionEnabled {
             Log.debug("[DatabaseManager] Database encryption disabled - no key set", category: .database)
-            return
+            return nil
         }
 
         // TODO(master-key-recovery): When DB encryption is formally integrated into the
@@ -4165,10 +4387,11 @@ public actor DatabaseManager: DatabaseProtocol {
             Log.error("[DatabaseManager] Failed to set database encryption key: \(message)", category: .database)
             Log.warning("[DatabaseManager] SQLCipher may not be available - falling back to unencrypted database", category: .database)
             // Don't throw - fall back to unencrypted database
-            return
+            return nil
         }
 
         Log.debug("[DatabaseManager] Database encryption key set successfully", category: .database)
+        return keyHex
     }
 
     private func verifyFTS5RuntimeSupport() throws {

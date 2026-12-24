@@ -2781,6 +2781,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         setupSearchOverlayPersistence()
         initializeDiskFrameBuffer()
         startDiskFrameBufferMemoryReporting()
+        UIDiagnostics.shared.observe(self, name: "TimelineVM")
     }
 
     /// Persist search overlay visibility state across app launches
@@ -4061,7 +4062,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             targetIndex = findClosestFrameIndex(to: targetDate)
         }
 
-        guard requestStillCurrent?() ?? true else { return nil }
+        // No staleness re-check here: everything since the post-fetch check above is synchronous, and
+        // `applyNavigationFrameWindow` legitimately moves the playhead (frames.didSet clamps currentIndex into
+        // the replacement window), so a playhead-identity check would always report the request as stale.
         navigateToFrame(targetIndex)
         return targetIndex
     }

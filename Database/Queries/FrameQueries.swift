@@ -14,8 +14,8 @@ public enum FrameQueries {
     static func insert(db: OpaquePointer, frame: FrameReference) throws -> Int64 {
         let sql = """
             INSERT INTO frame (
-                createdAt, imageFileName, segmentId, videoId, videoFrameIndex, isStarred, redactionReason, capture_trigger, processingStatus
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 4);
+                createdAt, imageFileName, segmentId, videoId, videoFrameIndex, isStarred, redactionReason, capture_trigger, displayId, processingStatus
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 4);
             """
 
         var statement: OpaquePointer?
@@ -59,6 +59,13 @@ public enum FrameQueries {
         // redactionReason: nullable, set when frame pixels were intentionally redacted
         bindTextOrNull(statement, 7, frame.metadata.redactionReason)
         bindTextOrNull(statement, 8, frame.metadata.captureTrigger?.rawValue)
+
+        // displayId: which display the frame shows (0 = unknown, stored as NULL)
+        if frame.metadata.displayID != 0 {
+            sqlite3_bind_int64(statement, 9, Int64(frame.metadata.displayID))
+        } else {
+            sqlite3_bind_null(statement, 9)
+        }
 
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw DatabaseError.queryFailed(
@@ -172,7 +179,6 @@ public enum FrameQueries {
     ) throws {
         let sanitizedState = sanitizeInPageURLState(state, frameId: frameId)
         let sanitizedRows = sanitizeInPageURLRows(rows, frameId: frameId)
-        try ensureInPageURLSchema(db: db)
         try beginTransaction(db: db)
         do {
             try deleteInPageURLRows(db: db, frameId: frameId)
@@ -191,7 +197,6 @@ public enum FrameQueries {
 
     /// Get resolved in-page URL rows for a frame.
     static func getInPageURLRows(db: OpaquePointer, frameId: Int64) throws -> [FrameInPageURLRow] {
-        try ensureInPageURLSchema(db: db)
         let sql = """
             SELECT r.ord, t.url, r.nid
             FROM frame_in_page_url r
@@ -227,7 +232,6 @@ public enum FrameQueries {
     }
 
     static func getInPageURLState(db: OpaquePointer, frameId: Int64) throws -> FrameInPageURLState? {
-        try ensureInPageURLSchema(db: db)
         let sql = """
             SELECT mousePosition, scrollPosition, videoCurrentTime
             FROM frame
@@ -1276,9 +1280,7 @@ public enum FrameQueries {
             try FTSQueries.deleteForFrames(db: db, frameIds: frameIDs)
             try SemanticIndexQueries.deleteDescriptions(db: db, frameIDs: frameIDs)
 
-            for frameID in frameIDs {
-                try deleteFrameRow(db: db, frameID: frameID)
-            }
+            try deleteFrameRows(db: db, frameIDs: frameIDs)
 
             // None of the V21 cognitive-memory tables (episode_frame,
             // entity_mention, keyframe_vector_metadata, memory_entity,
@@ -1299,8 +1301,10 @@ public enum FrameQueries {
         }
     }
 
-    private static func deleteFrameRow(db: OpaquePointer, frameID: Int64) throws {
-        let sql = "DELETE FROM frame WHERE id = ?;"
+    private static func deleteFrameRows(db: OpaquePointer, frameIDs: [Int64]) throws {
+        guard !frameIDs.isEmpty else { return }
+        let placeholders = Array(repeating: "?", count: frameIDs.count).joined(separator: ", ")
+        let sql = "DELETE FROM frame WHERE id IN (\(placeholders));"
         var statement: OpaquePointer?
         defer {
             sqlite3_finalize(statement)
@@ -1313,7 +1317,9 @@ public enum FrameQueries {
             )
         }
 
-        sqlite3_bind_int64(statement, 1, frameID)
+        for (index, frameID) in frameIDs.enumerated() {
+            sqlite3_bind_int64(statement, Int32(index + 1), frameID)
+        }
 
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw DatabaseError.queryFailed(

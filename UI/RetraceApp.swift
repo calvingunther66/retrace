@@ -304,11 +304,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let wakeResumeAttemptDelays: [Duration] = [.zero, .seconds(2), .seconds(5), .seconds(10)]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1); no-op otherwise.
+        UIDiagnostics.shared.startIfEnabled()
         // Check if another instance is already running. Relaunches still need to
         // reacquire the lock during handoff, but fresh launches should decide immediately.
         let isRelaunch = UserDefaults.standard.bool(forKey: "isRelaunching")
         let restartDebuggingSession = CrashRecoverySupport.beginRestartDebuggingSession()
         let launchTargetDescription: String
+        // Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1); no-op otherwise.
+        UIDiagnostics.shared.startIfEnabled()
         switch CrashRecoverySupport.currentLaunchTarget() {
         case .appBundle(let url):
             launchTargetDescription = "appBundle(\(url.path))"
@@ -823,11 +827,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menuBar.setup()
             self.menuBarManager = menuBar
 
+            if UIDiagnostics.isEnabled {
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.control, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.shift, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+            }
+
             // Configure the timeline window controller
             TimelineWindowController.shared.configure(coordinator: wrapper.coordinator)
 
             // Configure the dashboard window controller
             DashboardWindowController.shared.configure(coordinator: wrapper.coordinator)
+            if UIDiagnostics.isEnabled {
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.control, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.shift, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+            }
+
 
             // Configure the pause reminder window controller
             PauseReminderWindowController.shared.configure(coordinator: wrapper.coordinator)
