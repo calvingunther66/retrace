@@ -536,7 +536,7 @@ public actor CGWindowListCapture {
 
             // Check 1: Excluded app bundle IDs (check by bundle ID from PID)
             if let bundleID, config.excludedAppBundleIDs.contains(bundleID) {
-                traceCapture("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))")
+                traceCapture("[Exclusion] Excluding app window \(windowID) (bundleID: \(bundleID))")
                 excludedIDs.insert(windowID)
                 redactedWindowIDs.insert(windowID)
                 if redactionContextByWindowID[windowID] == nil {
@@ -676,7 +676,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                traceCapture("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'")
+                traceCapture("[Redaction] Redacting window \(windowID) by title rule")
                 continue
             }
 
@@ -696,7 +696,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                traceCapture("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'")
+                traceCapture("[Redaction] Redacting window \(windowID) by URL rule text in title")
                 continue
             }
 
@@ -746,7 +746,7 @@ public actor CGWindowListCapture {
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                 )
             }
-            traceCapture("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'")
+            traceCapture("[Redaction] Redacting window \(windowID) by URL rule")
 
         }
 
