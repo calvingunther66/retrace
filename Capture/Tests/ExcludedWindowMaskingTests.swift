@@ -6,6 +6,8 @@ import XCTest
 /// Drives the real capture path (rule matching, masking, blur, BGRA conversion) with known windows and
 /// pixels. The display is 100x50 points at 2x, showing 1 px black/white columns that any leak preserves.
 final class ExcludedWindowMaskingTests: XCTestCase {
+    /// No real process has this ID, so the app lookup finds nothing on any machine.
+    private static let foregroundPID: pid_t = 999_999
     private static let displayBounds = CGRect(x: 0, y: 0, width: 100, height: 50)
 
     func testExcludedWindowIsHiddenUpToItsEdgesAndNothingElseChanges() async throws {
@@ -117,7 +119,8 @@ final class ExcludedWindowMaskingTests: XCTestCase {
         let capture = CGWindowListCapture(windowServer: WindowServerAccess(
             onScreenWindows: { source.next() },
             displayImage: { _ in screenshot },
-            displayBounds: { _ in Self.displayBounds }
+            displayBounds: { _ in Self.displayBounds },
+            foregroundPID: { Self.foregroundPID }
         ))
         try await capture.startCapture(
             config: CaptureConfig(excludePrivateWindows: false, redactWindowTitlePatterns: titlePatterns),
@@ -136,6 +139,7 @@ final class ExcludedWindowMaskingTests: XCTestCase {
             kCGWindowNumber as String: id,
             kCGWindowName as String: title,
             kCGWindowOwnerName as String: "Test App",
+            kCGWindowOwnerPID as String: Self.foregroundPID,
             kCGWindowBounds as String: bounds.dictionaryRepresentation,
             kCGWindowLayer as String: 0,
             kCGWindowAlpha as String: alpha,
