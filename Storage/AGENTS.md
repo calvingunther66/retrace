@@ -26,7 +26,7 @@ Storage/
 │   ├── HEVCEncoder.swift         # AVAssetWriter HEVC encoder, fragmented MP4, tuning + hardware check
 │   └── FrameConverter.swift      # CapturedFrame BGRA bytes to CVPixelBuffer
 ├── WAL/
-│   ├── WALManager.swift          # Per-segment write-ahead log of raw frames, quarantine handling
+│   ├── WALManager.swift          # Per-segment write-ahead log: lossless LZFSE records (V2) + legacy raw reads, checksums, quarantine handling
 │   └── RecoveryManager.swift     # Startup recovery: re-encode orphaned WAL sessions, repair unfinalized videos
 └── Tests/                        # StorageTests target (path: Storage/Tests)
     ├── DirectoryManagerTests.swift
@@ -60,7 +60,7 @@ Location: `AppPaths.storageRoot` (default `~/Library/Application Support/Retrace
 │       └── DD/                    # e.g. 15
 │           └── <videoID>          # Int64 id, NO extension; the bytes are an MP4 (HEVC)
 ├── wal/
-│   └── active_segment_<videoID>/  # frames.bin (raw BGRA frames), frame_id_map.bin, metadata.json
+│   └── active_segment_<videoID>/  # frames.bin (losslessly compressed BGRA frames), frame_id_map.bin, metadata.json
 └── temp/                          # Scratch files (e.g. UUID.mp4 symlinks so AVAsset can open extensionless segments)
 ```
 
@@ -75,7 +75,17 @@ Location: `AppPaths.storageRoot` (default `~/Library/Application Support/Retrace
 `HEVCEncoder` (actor) uses `AVAssetWriter` + pixel-buffer adaptor with HEVC, a movie-fragment interval so a segment is readable while still being written, and a 30 fps media timeline (each frame is 1/30 s of video time; `frameIndex` is the position in the video, not a wall-clock offset). Hardware acceleration is verified at initialization and logged. `FrameConverter` builds `CVPixelBuffer`s from BGRA bytes.
 
 ### 2. Crash safety (WAL)
-`IncrementalSegmentWriter` writes each raw frame to the WAL (`WALManager`) before encoding, so a crash loses at most the in-flight frame. `RecoveryManager` runs on startup: it replays orphaned WAL sessions into video, checks video validity (`isVideoValid`) and discards unfinalised database video rows, and quarantines unreadable WAL data (`quarantined_segment_*` is discardable, `retained_segment_*` is kept). If the WAL directory is unusable `WALManager` throws `StorageError.walUnavailable` and `StorageManager` writes an emergency diagnostics report.
+`IncrementalSegmentWriter` writes each frame losslessly to the WAL (`WALManager`) before encoding, so a crash loses at most the in-flight frame. `RecoveryManager` runs on startup: it replays orphaned WAL sessions into video, checks video validity (`isVideoValid`) and discards unfinalised database video rows, and quarantines unreadable WAL data (`quarantined_segment_*` is discardable, `retained_segment_*` is kept). If the WAL directory is unusable `WALManager` throws `StorageError.walUnavailable` and `StorageManager` writes an emergency diagnostics report.
+
+WAL format and rules:
+- New records start with `RTRCWAL2`, then a UInt32 codec (0 = raw fallback, 1 = LZFSE), a UInt32 decoded size and a 32-byte SHA-256 of the pixels, followed by the original 36-byte frame header, metadata strings and payload. All integers are little-endian.
+- Records without the magic are the older raw format. They must stay readable, including both formats in one file. Builds from before V2 **cannot** read V2 records (see the version note in `WALManager`).
+- Records are independent: index scans skip payloads, and OCR/recovery decode one frame at a time. Losing `metadata.json` must not prevent recovery.
+- Only an incomplete last record counts as a truncated tail. A complete record with an unknown codec, impossible size or bad checksum fails that session, which is kept as `retained_segment_*`; it must never block other sessions.
+- Check decoded sizes against the dimensions and the 256 MiB frame limit before allocating. `readFrames` enforces a decoded budget (512 MiB at most), whatever the file size.
+- A failed append truncates the partial record (only if the seek gave a valid offset), closes the writer handle and drops both offset caches. Writer handles are an eight-entry LRU.
+- `appendFrame` saves metadata from the caller's copy of the session, so it must fold in the durable video state kept in `activeMetadata`.
+- WAL write latency reported to `StorageHealthMonitor` excludes compression time.
 
 ### 3. Reading frames
 `readFrame` opens the segment with `AVAssetImageGenerator` (via a temp `.mp4` symlink because segment files have no extension). Generators are cached per segment and evicted by `GeneratorCachePolicy`, which removes their link. `AVAssetReader` paths (decode, count, validity, rewrite) use `TemporaryVideoLink` with a `defer` so no link outlives the read. Segments still being written are read from the WAL (`readFrameFromWAL`).

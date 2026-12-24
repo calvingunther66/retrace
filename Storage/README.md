@@ -6,7 +6,7 @@
 ## Responsibility
 
 - Video segment creation (HEVC in an MP4 container via `AVAssetWriter`, hardware accelerated on Apple Silicon)
-- Crash-safe frame persistence (write-ahead log of raw frames) and startup recovery
+- Crash-safe frame persistence (write-ahead log of losslessly compressed frames) and startup recovery
 - Frame reads from finalized segments and from segments still being written
 - Segment rewrite/delete with interrupted-operation recovery
 - Disk space, I/O latency and volume health monitoring
