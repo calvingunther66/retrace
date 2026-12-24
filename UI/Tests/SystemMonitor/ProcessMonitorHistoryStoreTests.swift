@@ -3,6 +3,22 @@ import XCTest
 @testable import Retrace
 
 final class ProcessMonitorHistoryStoreTests: XCTestCase {
+    func testQuitDoesNotWaitForAStuckHistorySave() async {
+        let gate = AsyncStream.makeStream(of: Void.self)
+        let clock = ContinuousClock()
+        let start = clock.now
+        // Ignores cancellation, like a sample stuck in a system call.
+        let finished = await ProcessCPUMonitor.finishes(within: .milliseconds(100)) {
+            await Task.detached { for await _ in gate.stream { return } }.value
+        }
+        XCTAssertFalse(finished)
+        XCTAssertLessThan(clock.now - start, .seconds(5))
+        gate.continuation.finish()
+
+        let quickSave = await ProcessCPUMonitor.finishes(within: .seconds(5)) {}
+        XCTAssertTrue(quickSave)
+    }
+
     struct Bucket: ProcessMonitorHistoryBucket {
         let startTimestamp: TimeInterval
         var cpuNanoseconds: UInt64

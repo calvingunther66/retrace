@@ -115,6 +115,29 @@ final class ProcessCPUMonitor: ObservableObject {
         await sampler.flush()
     }
 
+    /// Whether `operation` finished within `timeout`. After a timeout it keeps running on its own;
+    /// a task group would wait for it, which is what callers such as quitting must not do.
+    nonisolated static func finishes(
+        within timeout: Duration,
+        _ operation: @escaping @Sendable () async -> Void
+    ) async -> Bool {
+        let (results, continuation) = AsyncStream.makeStream(of: Bool.self)
+        Task {
+            await operation()
+            continuation.yield(true)
+        }
+        let timer = Task {
+            try? await Task.sleep(for: timeout, clock: .continuous)
+            continuation.yield(false)
+        }
+        defer {
+            timer.cancel()
+            continuation.finish()
+        }
+        for await finished in results { return finished }
+        return false
+    }
+
     deinit {
         samplingTask?.cancel()
     }

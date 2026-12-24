@@ -1163,7 +1163,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Use terminateLater to avoid blocking the main thread during shutdown.
         Task { @MainActor [weak self] in
             await CrashRecoveryManager.shared.prepareForExpectedExit()
-            await ProcessCPUMonitor.shared.stopAndFlush()
+            // Bounded: a second quit waits for this flush, so a stuck sample must not hold it open.
+            if await !ProcessCPUMonitor.finishes(within: .seconds(1), { await ProcessCPUMonitor.shared.stopAndFlush() }) {
+                Log.warning("[AppDelegate] System Monitor history was not saved in time; quitting without it", category: .app)
+            }
             _ = await TimelineWindowController.shared.forceRecordSessionMetrics(timeoutMs: 350)
             self?.isTerminationFlushInProgress = false
             NSApp.reply(toApplicationShouldTerminate: true)
