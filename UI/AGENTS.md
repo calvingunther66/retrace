@@ -108,6 +108,7 @@ UI/
 │   ├── FaviconProvider.swift            # Favicon memory+disk cache and favicon view
 │   ├── FocusableTextInputSupport.swift  # Shared AppKit-backed text input wrapper and right-click deferral helpers for borderless UI surfaces
 │   ├── ProcessCPUMonitor.swift          # Shared process CPU+memory sampler + bounded 12h tally aggregation
+│   ├── ProcessMonitorHistoryStore.swift # System Monitor history on disk: checkpoint + per-bucket update journal, compaction, damage recovery
 │   ├── ProcessUsageLogCleanup.swift     # Removes the unused raw CPU log older builds left behind, without reading it
 │   ├── ProcessMemoryCardPresentation.swift # Local presentation controller + row builder for memory monitor card
 │   ├── ProcessMonitorModels.swift       # System Monitor snapshot/models + ranking/build helpers
@@ -170,12 +171,21 @@ UI/
     │   ├── SnapshotRenderer.swift        # Offscreen NSHostingView → PNG renderer (light/dark, 2x) + WCAG contrast helper; output in .build/ui-gallery/
     │   └── DesignSystemGalleryTests.swift # Renders Linen/Dusk components/real views at several widths + token WCAG contrast assertions
     ├── SystemMonitor/                    # System monitor XCTestCase files
+    │   ├── ProcessMonitorHistoryStoreTests.swift # Real files: incremental writes, old-tally migration, crash/corruption recovery, reset
     │   └── ProcessUsageLogCleanupTests.swift # Raw CPU log cleanup leaves tallies and recordings alone
     ├── Timeline/TimelineCoordinatorVisibilityDecisionTests.swift # Timeline coordinator visibility generation/race policy coverage
     ├── Timeline/TimelineCopyFeedbackTests.swift # Timeline copy image/text toast feedback coverage
     ├── Timeline/TimelinePositionRecoveryHintTests.swift # Timeline reopen Cmd+Z recovery hint behavior and policy coverage
     └── Timeline/                         # Timeline XCTestCase files
 ```
+
+## System Monitor History Persistence
+
+- The sampler actor keeps the bounded 12-hour tally in memory while idle and drops only derived chart state.
+- `ProcessMonitorHistoryStore` saves at most once a minute, appending only the changed buckets to `cpu_process_usage_tally.json.updates`. Closing the monitor and a normal quit flush pending history.
+- The checkpoint is rewritten every 30 minutes, or before the journal would pass 4 MB. Sequence numbers stop old journal records replaying over a newer checkpoint or a reset. Older tally files are migrated on the first save.
+- A half-written last record is trimmed. Damaged files are renamed to `.damaged` (one generation) and saving continues from what is still readable.
+- All file access stays on the sampler actor. Tests pass a temporary `storageRoot`; never point them at the live library.
 
 ## Feature Requirements
 
