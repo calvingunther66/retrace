@@ -81,8 +81,10 @@ public actor CognitiveReasoner: CognitiveReasonerProtocol {
         // Hop 3: Temporal Neighborhood Expansion
         // For top candidate frames, pull surrounding keyframes (±60s) to capture causal context
         var neighborFrameIDs: [Int64] = []
-        for focalID in (directFrameIDs + entityFrameIDs).prefix(5) {
-            if let focalFrame = try await database.getFrame(id: FrameID(value: focalID)) {
+        let focalIDs = Array((directFrameIDs + entityFrameIDs).prefix(5))
+        let focalFrames = try await database.getFrames(ids: focalIDs.map { FrameID(value: $0) })
+        for focalID in focalIDs {
+            if let focalFrame = focalFrames[FrameID(value: focalID)] {
                 let startNeighbor = focalFrame.timestamp.addingTimeInterval(-60)
                 let endNeighbor = focalFrame.timestamp.addingTimeInterval(60)
 
