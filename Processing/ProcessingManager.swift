@@ -40,6 +40,9 @@ public actor ProcessingManager: ProcessingProtocol {
     // Region-based OCR state
     private var fullFrameCache: FullFrameOCRCache?
     private var previousFrame: CapturedFrame?
+    /// True while one frame owns `previousFrame` and `fullFrameCache`. See `beginFrameExtraction()`.
+    private var isExtractingFrame = false
+    private var frameExtractionWaiters: [CheckedContinuation<Void, Never>] = []
     private var useRegionBasedOCR: Bool = true
 
 
@@ -70,6 +73,9 @@ public actor ProcessingManager: ProcessingProtocol {
 
 
     public func extractText(from frame: CapturedFrame) async throws -> ExtractedText {
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
+
         let instrumentation = await ProcessingExtractRequestInstrumentation.begin()
         let startTime = Date()
         do {
@@ -104,6 +110,34 @@ public actor ProcessingManager: ProcessingProtocol {
             await instrumentation.finish()
             Log.error("[ProcessingManager] Failed to extract text from frame at \(frame.timestamp) (app=\(frame.metadata.appName ?? "unknown"))", context: error, category: .processing)
             throw error
+        }
+    }
+
+    /// Waits (FIFO, suspended rather than blocked) until this call owns the region-OCR state.
+    ///
+    /// Actor methods reenter at every `await`, so with two queue workers a second frame could
+    /// replace `previousFrame` or the cached regions while the first was still in Vision, and the
+    /// first would then merge or return text belonging to the other frame. One frame at a time
+    /// owns that state from change detection through the `previousFrame` update.
+    ///
+    /// Deliberately no cancellation check after the wait: `FrameProcessingQueue` treats any error
+    /// thrown here as a failed attempt, so cancelling a waiting worker (e.g. on a power-profile
+    /// change) would spend the frame's retries. Each Vision call is bounded by its own watchdog,
+    /// which starts after the wait, so a waiter is always released.
+    private func beginFrameExtraction() async {
+        guard isExtractingFrame else {
+            isExtractingFrame = true
+            return
+        }
+        await withCheckedContinuation { frameExtractionWaiters.append($0) }
+    }
+
+    /// Hands ownership straight to the next waiter, so a newcomer cannot slip in between.
+    private func endFrameExtraction() {
+        if frameExtractionWaiters.isEmpty {
+            isExtractingFrame = false
+        } else {
+            frameExtractionWaiters.removeFirst().resume()
         }
     }
 
@@ -350,15 +384,15 @@ public actor ProcessingManager: ProcessingProtocol {
     /// Enable or disable region-based OCR
     /// When enabled, only changed regions are OCR'd for energy efficiency
     /// Tiles are used for change detection only - bounding boxes remain paragraph-level
-    public func setRegionBasedOCR(enabled: Bool) {
+    public func setRegionBasedOCR(enabled: Bool) async {
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
         useRegionBasedOCR = enabled
         if !enabled {
             // Clear cache and previous frame when disabled
-            Task {
-                await fullFrameCache?.invalidateAll()
-                await self.updateMemoryLedger()
-            }
+            await fullFrameCache?.invalidateAll()
             previousFrame = nil
+            await updateMemoryLedger()
         }
     }
 
@@ -369,6 +403,8 @@ public actor ProcessingManager: ProcessingProtocol {
 
     /// Invalidate the OCR cache (useful when significant UI changes occur)
     public func invalidateTileCache() async {
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
         await fullFrameCache?.invalidateAll()
         previousFrame = nil
         await updateMemoryLedger()
