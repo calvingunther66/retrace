@@ -171,6 +171,7 @@ private enum SegmentLogSanitizer {
 public final class PipelineStatusHolder: @unchecked Sendable {
     private let lock = NSLock()
     private var _isRunning = false
+    private var _isInterrupted = false
     private var _framesProcessed = 0
     private var _errors = 0
     private var _startTime: Date?
@@ -188,7 +189,8 @@ public final class PipelineStatusHolder: @unchecked Sendable {
             isRunning: _isRunning,
             framesProcessed: _framesProcessed,
             errors: _errors,
-            startTime: _startTime
+            startTime: _startTime,
+            isInterrupted: _isInterrupted
         )
     }
 
@@ -199,10 +201,17 @@ public final class PipelineStatusHolder: @unchecked Sendable {
         return (_pendingActorRequests, _maxPendingRequests, _slowResponseCount)
     }
 
-    func update(isRunning: Bool? = nil, framesProcessed: Int? = nil, errors: Int? = nil, startTime: Date?? = nil) {
+    func update(
+        isRunning: Bool? = nil,
+        isInterrupted: Bool? = nil,
+        framesProcessed: Int? = nil,
+        errors: Int? = nil,
+        startTime: Date?? = nil
+    ) {
         lock.lock()
         defer { lock.unlock() }
         if let isRunning = isRunning { _isRunning = isRunning }
+        if let isInterrupted = isInterrupted { _isInterrupted = isInterrupted }
         if let framesProcessed = framesProcessed { _framesProcessed = framesProcessed }
         if let errors = errors { _errors = errors }
         if let startTime = startTime { _startTime = startTime }
@@ -757,6 +766,11 @@ public actor AppCoordinator {
     private static let timelineStillWriterBufferLimit = 4
 
     private let timelineStillDiskWriter: TimelineStillDiskWriter
+    /// Holds the recording on/off state and the last unexpected stop. Injectable so tests never
+    /// touch the user's own recording state.
+    private let recordingDefaults: UserDefaults
+    /// Frames in a row that failed to save; drives the retry backoff. Reset by the next saved frame.
+    private var recordingFailureStreak = 0
     private var unexpectedRecordingStopState: UnexpectedRecordingStopState?
     private var hasLoadedUnexpectedRecordingStopState = false
     private var unexpectedRecordingStopCounters = UnexpectedRecordingStopCounters()
@@ -769,12 +783,20 @@ public actor AppCoordinator {
 
     // MARK: - Initialization
 
-    public init(services: ServiceContainer) {
+    public init(
+        services: ServiceContainer,
+        recordingDefaults: UserDefaults? = nil,
+        timelineStillDirectory: URL? = nil
+    ) {
         self.services = services
+        self.recordingDefaults = recordingDefaults ?? Self.userDefaultsSuite
         self.timelineStillDiskWriter = TimelineStillDiskWriter(
             bufferLimit: Self.timelineStillWriterBufferLimit,
             destinationResolver: { frameID in
-                Self.timelineDiskFrameBufferURL(for: frameID)
+                if let timelineStillDirectory {
+                    return timelineStillDirectory.appendingPathComponent("\(frameID).jpg")
+                }
+                return Self.timelineDiskFrameBufferURL(for: frameID)
             },
             encoder: { frame in
                 try Self.encodeCapturedFrameAsJPEG(frame)
@@ -793,6 +815,7 @@ public actor AppCoordinator {
     public init() {
         let services = ServiceContainer()
         self.services = services
+        self.recordingDefaults = Self.userDefaultsSuite
         self.timelineStillDiskWriter = TimelineStillDiskWriter(
             bufferLimit: Self.timelineStillWriterBufferLimit,
             destinationResolver: { frameID in
@@ -1263,9 +1286,9 @@ public actor AppCoordinator {
     private static let userDefaultsSuite = UserDefaults(suiteName: "io.retrace.app") ?? .standard
 
     /// Save recording state to UserDefaults for persistence across app restarts
-    private nonisolated func saveRecordingState(_ isRecording: Bool) {
-        Self.userDefaultsSuite.set(isRecording, forKey: Self.recordingStateKey)
-        Self.userDefaultsSuite.synchronize()  // Force immediate write to disk
+    private func saveRecordingState(_ isRecording: Bool) {
+        recordingDefaults.set(isRecording, forKey: Self.recordingStateKey)
+        recordingDefaults.synchronize()  // Force immediate write to disk
         Log.debug("[AppCoordinator] saveRecordingState(\(isRecording)) - saved to UserDefaults", category: .app)
     }
 
@@ -1273,7 +1296,7 @@ public actor AppCoordinator {
         guard !hasLoadedUnexpectedRecordingStopState else { return }
         hasLoadedUnexpectedRecordingStopState = true
 
-        guard let data = Self.userDefaultsSuite.data(
+        guard let data = recordingDefaults.data(
             forKey: Self.unexpectedRecordingStopStateStorageKey
         ) else {
             unexpectedRecordingStopState = nil
@@ -1287,10 +1310,10 @@ public actor AppCoordinator {
             )
         } catch {
             unexpectedRecordingStopState = nil
-            Self.userDefaultsSuite.removeObject(
+            recordingDefaults.removeObject(
                 forKey: Self.unexpectedRecordingStopStateStorageKey
             )
-            Self.userDefaultsSuite.synchronize()
+            recordingDefaults.synchronize()
             Log.warning(
                 "[RECORDING-STOP] Failed to decode persisted unexpected-stop state: \(error.localizedDescription)",
                 category: .app
@@ -1305,7 +1328,7 @@ public actor AppCoordinator {
         if let state {
             do {
                 let data = try JSONEncoder().encode(state)
-                Self.userDefaultsSuite.set(
+                recordingDefaults.set(
                     data,
                     forKey: Self.unexpectedRecordingStopStateStorageKey
                 )
@@ -1316,12 +1339,12 @@ public actor AppCoordinator {
                 )
             }
         } else {
-            Self.userDefaultsSuite.removeObject(
+            recordingDefaults.removeObject(
                 forKey: Self.unexpectedRecordingStopStateStorageKey
             )
         }
 
-        Self.userDefaultsSuite.synchronize()
+        recordingDefaults.synchronize()
     }
 
     public func getUnexpectedRecordingStopState() -> UnexpectedRecordingStopState? {
@@ -1334,6 +1357,21 @@ public actor AppCoordinator {
     }
 
     #if DEBUG
+    /// Runs the production recording loop on a supplied frame stream, so tests can use real storage,
+    /// encoding and database code without screen-recording permission.
+    /// Returns the loop's task, so a test can wait for it to finish.
+    func startPipelineForTesting(frameStream: AsyncStream<CapturedFrame>) -> Task<Void, Never> {
+        precondition(!isRunning)
+        isRunning = true
+        pipelineStartTime = Date()
+        statusHolder.update(isRunning: true, startTime: pipelineStartTime)
+        resetUnexpectedRecordingProgressTracking()
+        saveRecordingState(true)
+        let task = Task { await runPipeline(frameStream: frameStream) }
+        captureTask = task
+        return task
+    }
+
     public func debugInterruptCapturePipeline() async {
         guard isRunning else {
             Log.warning(
@@ -1565,7 +1603,7 @@ public actor AppCoordinator {
         #endif
 
         isRunning = false
-        statusHolder.update(isRunning: false)
+        statusHolder.update(isRunning: false, isInterrupted: false)
 
         if persistState {
             saveRecordingState(false)
@@ -1602,12 +1640,139 @@ public actor AppCoordinator {
     private func handleStorageVolumeMounted(_ notification: Notification) async {
         Log.info("[AppCoordinator] Storage volume mounted - validating StorageManager caches", category: .app)
         await services.storage.validateCaches()
+        // The outage may have come and gone while the screen was unchanged and no frame was due.
+        if recordingFailureStreak == 0, await isCaptureStorageReachable() {
+            await setRecordingInterrupted(false, reason: "storage_available")
+        }
     }
 
+    /// Called by the storage health monitor when the disk is nearly full or the storage folder went
+    /// away. A full disk needs the user, so recording pauses. A missing folder can come back by
+    /// itself (a reconnected drive), so recording stays on and the pipeline retries.
     private func handleStorageCriticalError() async {
-        Log.error("[AppCoordinator] Storage critical error - invalidating StorageManager caches and stopping pipeline", category: .app)
+        guard isRunning else { return }
+
+        if Self.isDiskNearlyFull(availableBytes: await availableStorageBytes()) {
+            await pauseRecordingForLowDiskSpace()
+            return
+        }
+
+        await services.storage.invalidateAllCaches()
+        if await !isCaptureStorageReachable() {
+            Log.error("[RecordingRecovery] Storage is unavailable; recording stays on and will retry", category: .app)
+            await setRecordingInterrupted(true, reason: "storage_unavailable")
+        }
+    }
+
+    private func pauseRecordingForLowDiskSpace() async {
+        Log.error("[AppCoordinator] Disk is nearly full - invalidating StorageManager caches and stopping pipeline", category: .app)
         await services.storage.invalidateAllCaches()
         try? await stopPipeline()
+    }
+
+    // MARK: - Recording Recovery
+
+    /// Same level at which `StorageHealthMonitor` asks for recording to stop.
+    private static let lowDiskSpacePauseThresholdBytes: Int64 = 512 * 1024 * 1024
+    /// Failures in a row before a database problem is shown as an interruption; a single locked
+    /// write is common and costs one frame.
+    private static let databaseFailuresBeforeInterruption = 3
+    /// Tries for one frame while storage itself works. After that the frame is the likely problem
+    /// and is dropped, so it cannot hold up the frames behind it.
+    private static let maxFrameRetriesWithStorageReady = 3
+
+    /// Frames in a row the encoder may skip as "busy" before it counts as broken.
+    private static let maxConsecutiveBackpressureDrops = 10
+
+    static func isWellFormed(_ frame: CapturedFrame) -> Bool {
+        guard frame.width > 0, frame.height > 0 else { return false }
+        let (minimumRowBytes, rowOverflow) = frame.width.multipliedReportingOverflow(by: 4)
+        let (byteCount, sizeOverflow) = frame.bytesPerRow.multipliedReportingOverflow(by: frame.height)
+        return !rowOverflow && !sizeOverflow
+            && frame.bytesPerRow >= minimumRowBytes
+            && frame.imageData.count >= byteCount
+    }
+
+    /// 0.25 s, 0.5 s, 1 s ... capped at 30 s.
+    static func recordingRetryDelay(afterFailures failures: Int) -> TimeInterval {
+        min(30, 0.25 * pow(2, Double(min(max(failures, 1) - 1, 7))))
+    }
+
+    static func isDiskNearlyFull(availableBytes: Int64?) -> Bool {
+        guard let availableBytes else { return false }
+        return availableBytes < lowDiskSpacePauseThresholdBytes
+    }
+
+    private static func isOutOfDiskSpaceError(_ error: Error) -> Bool {
+        if case StorageError.insufficientDiskSpace = error { return true }
+        return false
+    }
+
+    /// Fixed vocabulary for metrics and logs: never a path or an error message.
+    private static func recordingRecoveryReason(_ error: Error) -> String {
+        (error as? any RetraceError)?.errorCode ?? "system_io"
+    }
+
+    /// Nil when the storage folder cannot be read.
+    private func availableStorageBytes() async -> Int64? {
+        let root = await services.storage.getStorageDirectory()
+        // A fresh URL: URLs cache their resource values, and free space must be current.
+        return try? DiskSpaceMonitor.availableBytes(at: URL(fileURLWithPath: root.path, isDirectory: true))
+    }
+
+    /// A cheap look at the storage folder before asking storage to write. It never creates the
+    /// folder, so a disconnected drive is not replaced by a new folder at the same path.
+    private func isCaptureStorageReachable() async -> Bool {
+        let root = await services.storage.getStorageDirectory()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return false
+        }
+        let walRoot = root.appendingPathComponent("wal", isDirectory: true)
+        let writeTarget = FileManager.default.fileExists(atPath: walRoot.path) ? walRoot : root
+        return FileManager.default.isWritableFile(atPath: writeTarget.path)
+    }
+
+    private func setRecordingInterrupted(_ interrupted: Bool, reason: String) async {
+        guard !interrupted || isRunning else { return }
+        guard statusHolder.status.isInterrupted != interrupted else { return }
+        statusHolder.update(isInterrupted: interrupted)
+        Log.info("[RecordingRecovery] \(interrupted ? "interrupted" : "resumed") reason=\(reason)", category: .app)
+        try? await recordMetricEvent(
+            metricType: .recordingRecoveryAction,
+            metadata: Self.metricMetadata(["action": interrupted ? "interrupted" : "resumed", "reason": reason])
+        )
+    }
+
+    /// False once the run that started with these values was stopped, or stopped and started again.
+    private func isRecordingRunActive(startedRunning: Bool, startTime: Date?) -> Bool {
+        guard !Task.isCancelled else { return false }
+        return !startedRunning || (isRunning && pipelineStartTime == startTime)
+    }
+
+    private enum RecordingRetryWait {
+        case retry
+        case timelineOpened
+        case recordingStopped
+    }
+
+    /// Waits in short steps so that stopping, sleeping or opening the timeline takes effect at once.
+    private func waitBeforeRecordingRetry(
+        _ delay: TimeInterval,
+        startedRunning: Bool,
+        startTime: Date?
+    ) async -> RecordingRetryWait {
+        let deadline = Date().addingTimeInterval(delay)
+        while true {
+            guard isRecordingRunActive(startedRunning: startedRunning, startTime: startTime) else {
+                return .recordingStopped
+            }
+            if isTimelineVisible { return .timelineOpened }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return .retry }
+            try? await Task.sleep(for: .seconds(min(remaining, 0.5)), clock: .continuous)
+        }
     }
 
     /// Shutdown all services
@@ -2031,14 +2196,27 @@ public actor AppCoordinator {
         var pendingFrames: [BufferedFrame]
         var width: Int
         var height: Int
+        /// The video file is complete on disk; only its database rows may still need updating.
+        var isFileFinalized = false
     }
 
     /// Main pipeline: Capture → Storage → Processing → Database → Search
     /// Uses Rewind-style multi-resolution video writing
-    private func runPipeline() async {
+    ///
+    /// Storage and encoder errors do not end recording. The failing writer is replaced and the same
+    /// frame is retried with backoff, with the status marked interrupted until a frame is saved.
+    /// Only a nearly full disk pauses recording. Tests supply their own `frameStream`.
+    func runPipeline(frameStream suppliedFrameStream: AsyncStream<CapturedFrame>? = nil) async {
         Log.info("Pipeline processing started", category: .app)
 
-        let frameStream = await services.capture.frameStream
+        let startedRunning = isRunning
+        let startTime = pipelineStartTime
+        let frameStream: AsyncStream<CapturedFrame>
+        if let suppliedFrameStream {
+            frameStream = suppliedFrameStream
+        } else {
+            frameStream = await services.capture.frameStream
+        }
         var writersByResolution: [String: VideoWriterState] = [:]
         var pendingUnexpectedStop: PendingUnexpectedRecordingStop?
         var lastPipelineMemoryLogAt = Date.distantPast
@@ -2072,7 +2250,283 @@ public actor AppCoordinator {
             )
         }
 
-        for await frame in frameStream {
+        // Set by recordFrame once the encoder holds the frame; from then on a retry would record it twice.
+        var frameWasEncoded = false
+        var consecutiveBackpressureDrops = 0
+
+        func recordPipelineError(_ error: Error) {
+            totalErrors += 1
+            statusHolder.incrementErrors()
+            Log.error("[Pipeline] Error processing frame", category: .app, error: error)
+        }
+
+        /// Encodes one frame and writes its database rows.
+        func recordFrame(_ frame: CapturedFrame, resolutionKey: String) async throws {
+            var writerState: VideoWriterState
+
+            if var existingState = writersByResolution[resolutionKey] {
+                if existingState.frameCount >= maxFramesPerSegment || existingState.isFileFinalized {
+                    do {
+                        try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
+                    } catch let error as DatabaseError {
+                        // The video file is complete. Keep the writer so the next attempt
+                        // finishes its database rows before a new segment starts.
+                        writersByResolution[resolutionKey] = existingState
+                        throw error
+                    } catch {
+                        // Leave the video and WAL files alone: crash recovery rebuilds the segment
+                        // from them at the next launch. The current frame goes to a new segment.
+                        recordPipelineError(error)
+                    }
+                    writersByResolution.removeValue(forKey: resolutionKey)
+                    writerState = try await createNewWriterState(width: frame.width, height: frame.height)
+                    writersByResolution[resolutionKey] = writerState
+                } else {
+                    writerState = existingState
+                }
+            } else {
+                if let unfinalised = try await services.database.getUnfinalisedVideoByResolution(
+                    width: frame.width,
+                    height: frame.height
+                ), try await shouldResumeUnfinalisedVideo(unfinalised) {
+                    Log.info("Resuming unfinalised video \(unfinalised.id) for resolution \(resolutionKey)", category: .app)
+                    writerState = try await resumeWriterState(from: unfinalised)
+                } else {
+                    writerState = try await createNewWriterState(width: frame.width, height: frame.height)
+                }
+                writersByResolution[resolutionKey] = writerState
+            }
+
+            #if DEBUG
+            if debugInterruptEncodingOnNextAppend {
+                debugInterruptEncodingOnNextAppend = false
+                Log.warning(
+                    "[RECORDING-STOP][DEBUG] Interrupting active writer before append videoDBID=\(writerState.videoDBID) resolution=\(resolutionKey)",
+                    category: .app
+                )
+                await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
+            }
+            #endif
+
+            try await writerState.writer.appendFrame(frame)
+
+            // Verify encoder actually wrote the frame by checking its frame count
+            // This detects if the encoder silently failed or auto-finalized
+            let actualEncoderFrameCount = await writerState.writer.frameCount
+            if actualEncoderFrameCount != writerState.frameCount + 1 {
+                let summary =
+                    "Encoder frame count \(actualEncoderFrameCount) did not match expected \(writerState.frameCount + 1) " +
+                    "for videoDBID=\(writerState.videoDBID) at \(resolutionKey)."
+                Log.error("[ENCODER-MISMATCH] \(summary)", category: .app)
+                throw StorageModuleError.encodingFailed(underlying: summary)
+            }
+
+            writerState.frameCount += 1
+            frameWasEncoded = true
+            // The frame is in the video now. Keep the count and pending work even when a database
+            // step below throws, or the next frame would look like an encoder mismatch.
+            defer { writersByResolution[resolutionKey] = writerState }
+
+            if writerState.width == 0 {
+                writerState.width = await writerState.writer.frameWidth
+                writerState.height = await writerState.writer.frameHeight
+            }
+
+            try await trackSessionChange(frame: frame)
+
+            guard let appSegmentID = currentSegmentID else {
+                Log.warning("No current app segment ID for frame insertion", category: .app)
+                return
+            }
+
+            let frameIndexInSegment = writerState.frameCount - 1
+            let frameRef = FrameReference(
+                id: FrameID(value: 0),
+                timestamp: frame.timestamp,
+                segmentID: AppSegmentID(value: appSegmentID),
+                videoID: VideoSegmentID(value: writerState.videoDBID),
+                frameIndexInSegment: frameIndexInSegment,
+                metadata: frame.metadata,
+                source: .native
+            )
+            let frameID = try await services.database.insertFrame(frameRef)
+            let acceptedAt = Date()
+            recordAcceptedFrameProgress(at: acceptedAt)
+            await persistGlobalMousePositionIfNeeded(
+                frameID: frameID,
+                capturedFrame: frame
+            )
+            await writeCapturedFrameStillToTimelineDiskCache(
+                frameID: frameID,
+                frame: frame
+            )
+            scheduleInPageURLMetadataCaptureIfNeeded(
+                frameID: frameID,
+                frameMetadata: frame.metadata
+            )
+
+            // Persist WAL mapping for exact frameID -> raw frame lookup while segment is unfinalized.
+            if let storageManager = services.storage as? StorageManager {
+                let walVideoID = await writerState.writer.segmentID
+                let walManager = await storageManager.getWALManager()
+
+                // The WAL's physical frame index can drift from the encoder-side
+                // frameIndexInSegment: WAL writes happen unconditionally before encoding, so a
+                // backpressure-coalesced frame (WAL write succeeds, encode throws) advances the
+                // WAL's index without advancing the encoder's. Key off the writer's own WAL-side
+                // counter so registerFrameID never resolves frameID to a stale/wrong physical
+                // frame after a coalesce.
+                let walFrameIndex: Int
+                if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
+                    walFrameIndex = (await incrementalWriter.walFrameCount) - 1
+                    if walFrameIndex != frameIndexInSegment,
+                       !walDesyncWarnedVideoIDs.contains(writerState.videoDBID) {
+                        walDesyncWarnedVideoIDs.insert(writerState.videoDBID)
+                        Log.warning(
+                            "[WAL] Frame index desync detected for videoDBID=\(writerState.videoDBID): " +
+                                "WAL-side index=\(walFrameIndex) vs encoder-side index=\(frameIndexInSegment) " +
+                                "(frameID=\(frameID)); a prior frame was likely coalesced under backpressure. " +
+                                "Using the WAL-side index to avoid a stale OCR read. (Logged once per segment.)",
+                            category: .app
+                        )
+                    }
+                } else {
+                    Log.error(
+                        "[WAL] Writer for videoDBID=\(writerState.videoDBID) is not an IncrementalSegmentWriter; " +
+                            "cannot resolve the WAL-side frame index for frame \(frameID). Falling back to the " +
+                            "encoder-side index \(frameIndexInSegment), which can desync after a backpressure coalesce.",
+                        category: .app
+                    )
+                    walFrameIndex = frameIndexInSegment
+                }
+
+                do {
+                    try await walManager.registerFrameID(
+                        videoID: walVideoID,
+                        frameID: frameID,
+                        frameIndex: walFrameIndex
+                    )
+                } catch {
+                    Log.warning(
+                        "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(walFrameIndex)): \(error)",
+                        category: .app
+                    )
+                }
+            }
+
+            let appNameForLog = frame.metadata.appName ?? "nil"
+            let appBundleIDForLog = frame.metadata.appBundleID ?? "nil"
+            let windowNameForLog = Self.privateRedactionTracePreview(frame.metadata.windowName)
+            let redactionReasonForLog = frame.metadata.redactionReason ?? "none"
+
+            Log.verbose(
+                "[CAPTURE-DEBUG] Captured frameID=\(frameID), videoDBID=\(writerState.videoDBID), frameIndexInSegment=\(frameIndexInSegment), bundleID=\(appBundleIDForLog), app=\(appNameForLog), window=\(windowNameForLog), redactionReason=\(redactionReasonForLog)",
+                category: .app
+            )
+
+            if writerState.frameCount % videoUpdateInterval == 0 {
+                let width = await writerState.writer.frameWidth
+                let height = await writerState.writer.frameHeight
+                let fileSize = await writerState.writer.currentFileSize
+                try await services.database.updateVideoSegment(
+                    id: writerState.videoDBID,
+                    width: width,
+                    height: height,
+                    fileSize: fileSize,
+                    frameCount: writerState.frameCount
+                )
+            }
+
+            guard let processingQueue = await services.processingQueue else {
+                Log.error("Processing queue not initialized", category: .app)
+                return
+            }
+
+            // Track frame in pending buffer until it's confirmed flushed/readable.
+            let bufferedFrame = BufferedFrame(
+                frameID: frameID,
+                frameIndexInSegment: frameIndexInSegment,
+                acceptedAt: acceptedAt
+            )
+
+            // Add frame to the pending buffer
+            writerState.pendingFrames.append(bufferedFrame)
+
+            // Check if first fragment has been written (makes video readable at all)
+            if !writerState.isReadable {
+                writerState.isReadable = await writerState.writer.hasFragmentWritten
+                if writerState.isReadable {
+                    Log.info("First video fragment written for \(resolutionKey) - frames now readable from disk", category: .app)
+                }
+            }
+
+            // Get the count of frames confirmed flushed to disk
+            // Frames with frameIndex < flushedCount are guaranteed to be readable
+            let flushedCount = await writerState.writer.framesFlushedToDisk
+
+            // Mark frames as readable and enqueue for OCR if they've been flushed to disk
+            try await publishReadableFrames(
+                &writerState,
+                flushedCount: flushedCount,
+                processingQueue: processingQueue
+            )
+
+            if flushedCount > writerState.persistedReadableFrameCount {
+                let storageManager = services.storage
+                let walVideoID = await writerState.writer.segmentID
+                let walManager = await storageManager.getWALManager()
+                let durableFileSizeBytes: Int64
+                if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
+                    durableFileSizeBytes = await incrementalWriter.durableFileSizeBytes
+                } else {
+                    durableFileSizeBytes = await writerState.writer.currentFileSize
+                }
+
+                do {
+                    try await walManager.updateDurableVideoState(
+                        videoID: walVideoID,
+                        readableFrameCount: flushedCount,
+                        durableVideoFileSizeBytes: durableFileSizeBytes
+                    )
+                    writerState.persistedReadableFrameCount = flushedCount
+                } catch {
+                    Log.warning(
+                        "[WAL] Failed to persist durable video frontier for video \(walVideoID.value) at flushedCount=\(flushedCount): \(error)",
+                        category: .app
+                    )
+                }
+            }
+
+            writersByResolution[resolutionKey] = writerState
+            if let stalledWriter = Self.stalledUnreadableWriter(
+                in: Self.unexpectedRecordingStopWriterSnapshots(from: writersByResolution),
+                now: Date()
+            ) {
+                let activeVideoIDs = Set(writersByResolution.values.map(\.videoDBID))
+                stalledUnreadableWriterWarningVideoIDs.formIntersection(activeVideoIDs)
+                if !stalledUnreadableWriterWarningVideoIDs.contains(stalledWriter.videoDBID) {
+                    let pendingAgeSeconds = stalledWriter.oldestPendingUnreadableAt.map {
+                        max(0, Int(Date().timeIntervalSince($0)))
+                    } ?? 0
+                    Log.warning(
+                        "[Pipeline] Writer remains unreadable videoDBID=\(stalledWriter.videoDBID) resolution=\(stalledWriter.resolutionKey) " +
+                            "pendingAgeSeconds=\(pendingAgeSeconds) pendingUnreadableFrames=\(stalledWriter.pendingUnreadableFrameCount); " +
+                            "keeping writer active because at least one other writer is readable.",
+                        category: .app
+                    )
+                    stalledUnreadableWriterWarningVideoIDs.insert(stalledWriter.videoDBID)
+                }
+            }
+            maybeLogPipelineMemory(reason: "steady-state")
+            totalFramesProcessed += 1
+            statusHolder.incrementFrames()
+
+            if totalFramesProcessed % 10 == 0 {
+                Log.debug("Pipeline processed \(totalFramesProcessed) frames, \(writersByResolution.count) active writers", category: .app)
+            }
+        }
+
+        captureLoop: for await frame in frameStream {
             Log.verbose("[Pipeline] Received frame from stream: \(frame.width)x\(frame.height), app=\(frame.metadata.appName)", category: .app)
 
             if Task.isCancelled {
@@ -2113,309 +2567,103 @@ public actor AppCoordinator {
                 continue
             }
 
-            do {
-                let resolutionKey = "\(frame.width)x\(frame.height)"
-                var writerState: VideoWriterState
+            // No retry can fix a malformed frame, and in the WAL it would break crash recovery.
+            guard Self.isWellFormed(frame) else {
+                recordPipelineError(CaptureError.invalidFrame)
+                continue
+            }
 
-                if var existingState = writersByResolution[resolutionKey] {
-                    if existingState.frameCount >= maxFramesPerSegment {
-                        try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
-                        writersByResolution.removeValue(forKey: resolutionKey)
-                        writerState = try await createNewWriterState(width: frame.width, height: frame.height)
-                        writersByResolution[resolutionKey] = writerState
-                    } else {
-                        writerState = existingState
+            let resolutionKey = "\(frame.width)x\(frame.height)"
+            var retriesWithStorageReady = 0
+            var isRetry = false
+
+            while true {
+                frameWasEncoded = false
+                var didAttemptWrite = false
+                do {
+                    if isRetry || statusHolder.status.isInterrupted {
+                        guard await isCaptureStorageReachable() else {
+                            throw StorageError.walUnavailable(reason: "Storage folder is missing or not writable")
+                        }
                     }
-                } else {
-                    if let unfinalised = try await services.database.getUnfinalisedVideoByResolution(
-                        width: frame.width,
-                        height: frame.height
-                    ), try await shouldResumeUnfinalisedVideo(unfinalised) {
-                        Log.info("Resuming unfinalised video \(unfinalised.id) for resolution \(resolutionKey)", category: .app)
-                        writerState = try await resumeWriterState(from: unfinalised)
-                    } else {
-                        writerState = try await createNewWriterState(width: frame.width, height: frame.height)
+                    if isRetry {
+                        try await services.storage.validateCaptureReadiness()
+                        retriesWithStorageReady += 1
                     }
-                    writersByResolution[resolutionKey] = writerState
-                }
 
-                #if DEBUG
-                if debugInterruptEncodingOnNextAppend {
-                    debugInterruptEncodingOnNextAppend = false
-                    Log.warning(
-                        "[RECORDING-STOP][DEBUG] Interrupting active writer before append videoDBID=\(writerState.videoDBID) resolution=\(resolutionKey)",
-                        category: .app
-                    )
-                    await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
-                }
-                #endif
+                    didAttemptWrite = true
+                    try await recordFrame(frame, resolutionKey: resolutionKey)
+                    recordingFailureStreak = 0
+                    consecutiveBackpressureDrops = 0
+                    await setRecordingInterrupted(false, reason: "writes_resumed")
+                    continue captureLoop
+                } catch {
+                    guard isRecordingRunActive(startedRunning: startedRunning, startTime: startTime) else {
+                        break captureLoop
+                    }
+                    recordPipelineError(error)
 
-                try await writerState.writer.appendFrame(frame)
+                    // The encoder was briefly busy and skipped this frame on purpose, so the writer is
+                    // healthy. An encoder that never catches up is broken and gets replaced below.
+                    if HEVCEncoder.isBackpressureDrop(error) {
+                        consecutiveBackpressureDrops += 1
+                        if consecutiveBackpressureDrops < Self.maxConsecutiveBackpressureDrops {
+                            continue captureLoop
+                        }
+                        Log.error("[RecordingRecovery] Encoder accepted no frame for \(consecutiveBackpressureDrops) frames in a row; replacing it", category: .app)
+                    }
+                    consecutiveBackpressureDrops = 0
 
-                // Verify encoder actually wrote the frame by checking its frame count
-                // This detects if the encoder silently failed or auto-finalized
-                let actualEncoderFrameCount = await writerState.writer.frameCount
-                if actualEncoderFrameCount != writerState.frameCount + 1 {
-                    let summary =
-                        "Encoder frame count \(actualEncoderFrameCount) did not match expected \(writerState.frameCount + 1) " +
-                        "for videoDBID=\(writerState.videoDBID) at \(resolutionKey)."
-                    Log.error("[ENCODER-MISMATCH] \(summary)", category: .app)
-                    requestUnexpectedStop(
-                        reason: .encoderMismatch,
-                        summary: summary
-                    )
-                    await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
-                    writersByResolution.removeValue(forKey: resolutionKey)
-                    break
-                }
-
-                writerState.frameCount += 1
-
-                if writerState.width == 0 {
-                    writerState.width = await writerState.writer.frameWidth
-                    writerState.height = await writerState.writer.frameHeight
-                }
-
-                try await trackSessionChange(frame: frame)
-
-                guard let appSegmentID = currentSegmentID else {
-                    Log.warning("No current app segment ID for frame insertion", category: .app)
-                    writersByResolution[resolutionKey] = writerState
-                    continue
-                }
-
-                let frameIndexInSegment = writerState.frameCount - 1
-                let frameRef = FrameReference(
-                    id: FrameID(value: 0),
-                    timestamp: frame.timestamp,
-                    segmentID: AppSegmentID(value: appSegmentID),
-                    videoID: VideoSegmentID(value: writerState.videoDBID),
-                    frameIndexInSegment: frameIndexInSegment,
-                    metadata: frame.metadata,
-                    source: .native
-                )
-                let frameID = try await services.database.insertFrame(frameRef)
-                let acceptedAt = Date()
-                recordAcceptedFrameProgress(at: acceptedAt)
-                await persistGlobalMousePositionIfNeeded(
-                    frameID: frameID,
-                    capturedFrame: frame
-                )
-                await writeCapturedFrameStillToTimelineDiskCache(
-                    frameID: frameID,
-                    frame: frame
-                )
-                scheduleInPageURLMetadataCaptureIfNeeded(
-                    frameID: frameID,
-                    frameMetadata: frame.metadata
-                )
-
-                // Persist WAL mapping for exact frameID -> raw frame lookup while segment is unfinalized.
-                if let storageManager = services.storage as? StorageManager {
-                    let walVideoID = await writerState.writer.segmentID
-                    let walManager = await storageManager.getWALManager()
-
-                    // The WAL's physical frame index can drift from the encoder-side
-                    // frameIndexInSegment: WAL writes happen unconditionally before encoding, so a
-                    // backpressure-coalesced frame (WAL write succeeds, encode throws) advances the
-                    // WAL's index without advancing the encoder's. Key off the writer's own WAL-side
-                    // counter so registerFrameID never resolves frameID to a stale/wrong physical
-                    // frame after a coalesce.
-                    let walFrameIndex: Int
-                    if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
-                        walFrameIndex = (await incrementalWriter.walFrameCount) - 1
-                        if walFrameIndex != frameIndexInSegment,
-                           !walDesyncWarnedVideoIDs.contains(writerState.videoDBID) {
-                            walDesyncWarnedVideoIDs.insert(writerState.videoDBID)
-                            Log.warning(
-                                "[WAL] Frame index desync detected for videoDBID=\(writerState.videoDBID): " +
-                                    "WAL-side index=\(walFrameIndex) vs encoder-side index=\(frameIndexInSegment) " +
-                                    "(frameID=\(frameID)); a prior frame was likely coalesced under backpressure. " +
-                                    "Using the WAL-side index to avoid a stale OCR read. (Logged once per segment.)",
-                                category: .app
+                    let availableBytes = await availableStorageBytes()
+                    if Self.isOutOfDiskSpaceError(error) || Self.isDiskNearlyFull(availableBytes: availableBytes) {
+                        let availableGB = Double(availableBytes ?? 0) / (1024 * 1024 * 1024)
+                        Task { @MainActor in
+                            NotificationCenter.default.post(
+                                name: .storageCriticalLow,
+                                object: ["availableGB": availableGB, "shouldStop": true]
                             )
                         }
-                    } else {
-                        Log.error(
-                            "[WAL] Writer for videoDBID=\(writerState.videoDBID) is not an IncrementalSegmentWriter; " +
-                                "cannot resolve the WAL-side frame index for frame \(frameID). Falling back to the " +
-                                "encoder-side index \(frameIndexInSegment), which can desync after a backpressure coalesce.",
-                            category: .app
-                        )
-                        walFrameIndex = frameIndexInSegment
+                        Task { [weak self] in
+                            await self?.pauseRecordingForLowDiskSpace()
+                        }
+                        continue captureLoop
                     }
 
-                    do {
-                        try await walManager.registerFrameID(
-                            videoID: walVideoID,
-                            frameID: frameID,
-                            frameIndex: walFrameIndex
-                        )
-                    } catch {
-                        Log.warning(
-                            "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(walFrameIndex)): \(error)",
-                            category: .app
-                        )
+                    recordingFailureStreak += 1
+                    let isDatabaseFailure = error is DatabaseError
+                    if !isDatabaseFailure || recordingFailureStreak >= Self.databaseFailuresBeforeInterruption {
+                        await setRecordingInterrupted(true, reason: Self.recordingRecoveryReason(error))
                     }
-                }
 
-                let appNameForLog = frame.metadata.appName ?? "nil"
-                let appBundleIDForLog = frame.metadata.appBundleID ?? "nil"
-                let windowNameForLog = Self.privateRedactionTracePreview(frame.metadata.windowName)
-                let redactionReasonForLog = frame.metadata.redactionReason ?? "none"
+                    // Only this frame's database rows failed; the video and its writer are fine.
+                    if frameWasEncoded {
+                        continue captureLoop
+                    }
 
-                Log.verbose(
-                    "[CAPTURE-DEBUG] Captured frameID=\(frameID), videoDBID=\(writerState.videoDBID), frameIndexInSegment=\(frameIndexInSegment), bundleID=\(appBundleIDForLog), app=\(appNameForLog), window=\(windowNameForLog), redactionReason=\(redactionReasonForLog)",
-                    category: .app
-                )
+                    if didAttemptWrite, !isDatabaseFailure,
+                       let brokenWriter = writersByResolution.removeValue(forKey: resolutionKey) {
+                        await retireBrokenWriter(brokenWriter)
+                    }
 
-                if writerState.frameCount % videoUpdateInterval == 0 {
-                    let width = await writerState.writer.frameWidth
-                    let height = await writerState.writer.frameHeight
-                    let fileSize = await writerState.writer.currentFileSize
-                    try await services.database.updateVideoSegment(
-                        id: writerState.videoDBID,
-                        width: width,
-                        height: height,
-                        fileSize: fileSize,
-                        frameCount: writerState.frameCount
+                    guard retriesWithStorageReady < Self.maxFrameRetriesWithStorageReady else {
+                        Log.warning("[RecordingRecovery] Dropping a frame that keeps failing while storage is available", category: .app)
+                        continue captureLoop
+                    }
+
+                    let delay = Self.recordingRetryDelay(afterFailures: recordingFailureStreak)
+                    Log.warning(
+                        "[RecordingRecovery] Retrying in \(delay)s failures=\(recordingFailureStreak) reason=\(Self.recordingRecoveryReason(error))",
+                        category: .app
                     )
-                }
-
-                guard let processingQueue = await services.processingQueue else {
-                    Log.error("Processing queue not initialized", category: .app)
-                    writersByResolution[resolutionKey] = writerState
-                    continue
-                }
-
-                // Track frame in pending buffer until it's confirmed flushed/readable.
-                let bufferedFrame = BufferedFrame(
-                    frameID: frameID,
-                    frameIndexInSegment: frameIndexInSegment,
-                    acceptedAt: acceptedAt
-                )
-
-                // Add frame to the pending buffer
-                writerState.pendingFrames.append(bufferedFrame)
-
-                // Check if first fragment has been written (makes video readable at all)
-                if !writerState.isReadable {
-                    writerState.isReadable = await writerState.writer.hasFragmentWritten
-                    if writerState.isReadable {
-                        Log.info("First video fragment written for \(resolutionKey) - frames now readable from disk", category: .app)
+                    switch await waitBeforeRecordingRetry(delay, startedRunning: startedRunning, startTime: startTime) {
+                    case .retry:
+                        isRetry = true
+                    case .timelineOpened:
+                        continue captureLoop
+                    case .recordingStopped:
+                        break captureLoop
                     }
                 }
-
-                // Get the count of frames confirmed flushed to disk
-                // Frames with frameIndex < flushedCount are guaranteed to be readable
-                let flushedCount = await writerState.writer.framesFlushedToDisk
-
-                // Mark frames as readable and enqueue for OCR if they've been flushed to disk
-                while let firstFrame = writerState.pendingFrames.first,
-                      firstFrame.frameIndexInSegment < flushedCount {
-                    let frameToEnqueue = writerState.pendingFrames.removeFirst()
-                    // Mark frame as readable now that it's confirmed flushed to video file
-                    try await services.database.markFrameReadable(frameID: frameToEnqueue.frameID)
-                    recordReadableFrameProgress(at: Date())
-                    try await processingQueue.enqueue(frameID: frameToEnqueue.frameID)
-                }
-
-                if flushedCount > writerState.persistedReadableFrameCount {
-                    let storageManager = services.storage
-                    let walVideoID = await writerState.writer.segmentID
-                    let walManager = await storageManager.getWALManager()
-                    let durableFileSizeBytes: Int64
-                    if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
-                        durableFileSizeBytes = await incrementalWriter.durableFileSizeBytes
-                    } else {
-                        durableFileSizeBytes = await writerState.writer.currentFileSize
-                    }
-
-                    do {
-                        try await walManager.updateDurableVideoState(
-                            videoID: walVideoID,
-                            readableFrameCount: flushedCount,
-                            durableVideoFileSizeBytes: durableFileSizeBytes
-                        )
-                        writerState.persistedReadableFrameCount = flushedCount
-                    } catch {
-                        Log.warning(
-                            "[WAL] Failed to persist durable video frontier for video \(walVideoID.value) at flushedCount=\(flushedCount): \(error)",
-                            category: .app
-                        )
-                    }
-                }
-
-                writersByResolution[resolutionKey] = writerState
-                if let stalledWriter = Self.stalledUnreadableWriter(
-                    in: Self.unexpectedRecordingStopWriterSnapshots(from: writersByResolution),
-                    now: Date()
-                ) {
-                    let activeVideoIDs = Set(writersByResolution.values.map(\.videoDBID))
-                    stalledUnreadableWriterWarningVideoIDs.formIntersection(activeVideoIDs)
-                    if !stalledUnreadableWriterWarningVideoIDs.contains(stalledWriter.videoDBID) {
-                        let pendingAgeSeconds = stalledWriter.oldestPendingUnreadableAt.map {
-                            max(0, Int(Date().timeIntervalSince($0)))
-                        } ?? 0
-                        Log.warning(
-                            "[Pipeline] Writer remains unreadable videoDBID=\(stalledWriter.videoDBID) resolution=\(stalledWriter.resolutionKey) " +
-                                "pendingAgeSeconds=\(pendingAgeSeconds) pendingUnreadableFrames=\(stalledWriter.pendingUnreadableFrameCount); " +
-                                "keeping writer active because at least one other writer is readable.",
-                            category: .app
-                        )
-                        stalledUnreadableWriterWarningVideoIDs.insert(stalledWriter.videoDBID)
-                    }
-                }
-                maybeLogPipelineMemory(reason: "steady-state")
-                totalFramesProcessed += 1
-                statusHolder.incrementFrames()
-
-                if totalFramesProcessed % 10 == 0 {
-                    Log.debug("Pipeline processed \(totalFramesProcessed) frames, \(writersByResolution.count) active writers", category: .app)
-                }
-
-            } catch let error as StorageError {
-                totalErrors += 1
-                statusHolder.incrementErrors()
-                Log.error("[Pipeline] Error processing frame", category: .app, error: error)
-
-                if case .insufficientDiskSpace = error {
-                    Task { @MainActor in
-                        NotificationCenter.default.post(
-                            name: .storageCriticalLow,
-                            object: ["availableGB": 0.0, "shouldStop": true]
-                        )
-                    }
-                    Task { [weak self] in
-                        await self?.handleStorageCriticalError()
-                    }
-                    continue
-                }
-
-                // File write failures mean the active writer is no longer trustworthy.
-                // Stop recording instead of pretending capture is still healthy.
-                if case .fileWriteFailed = error {
-                    let resolutionKey = "\(frame.width)x\(frame.height)"
-                    if let brokenWriter = writersByResolution[resolutionKey] {
-                        let summary =
-                            "File write failed for videoDBID=\(brokenWriter.videoDBID) at \(resolutionKey). " +
-                            "Recording was turned off to avoid claiming capture is healthy."
-                        Log.error("[RECORDING-STOP] \(summary)", category: .app)
-                        requestUnexpectedStop(
-                            reason: .fileWriteFailed,
-                            summary: summary
-                        )
-                        await cancelBrokenWriterPreservingRecoveryData(brokenWriter.writer)
-                        writersByResolution.removeValue(forKey: resolutionKey)
-                        break
-                    }
-                }
-                continue
-            } catch {
-                totalErrors += 1
-                statusHolder.incrementErrors()
-                Log.error("[Pipeline] Error processing frame", category: .app, error: error)
-                continue
             }
         }
 
@@ -2514,11 +2762,16 @@ public actor AppCoordinator {
                     category: .app,
                     error: error
                 )
+                if writerState.isFileFinalized {
+                    // The video is complete and its WAL is gone, so deleting the file would lose the
+                    // recording. Keep the writer; the next frame finishes its database rows.
+                    writersByResolution[resolutionKey] = writerState
+                    continue
+                }
                 await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
             }
+            writersByResolution.removeValue(forKey: resolutionKey)
         }
-
-        writersByResolution.removeAll()
     }
 
     private func logPipelineMemorySnapshot(writersByResolution: [String: VideoWriterState], reason: String) {
@@ -2836,6 +3089,22 @@ public actor AppCoordinator {
         }
     }
 
+    /// Take a failed writer out of service without losing frames already recorded with it.
+    private func retireBrokenWriter(_ writerState: VideoWriterState) async {
+        guard !writerState.isFileFinalized else { return }
+
+        guard writerState.frameCount == 0 else {
+            // Its frames stay in the WAL and are rebuilt at the next launch.
+            await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
+            return
+        }
+
+        // Nothing was recorded with this writer, and the current frame is about to be retried. Clean
+        // up, or a long outage would leave one raw frame and one empty video row per attempt.
+        try? await writerState.writer.cancel()
+        try? await services.database.deleteVideoSegment(id: VideoSegmentID(value: writerState.videoDBID))
+    }
+
     private func resumeWriterState(from unfinalised: UnfinalisedVideo) async throws -> VideoWriterState {
         let writer = try await services.storage.createSegmentWriter()
         try await finalizeUnfinalisedVideoBeforeResuming(unfinalised)
@@ -3033,7 +3302,10 @@ public actor AppCoordinator {
         let encoderFrameCount = await writerState.writer.frameCount
         Log.info("[FINALIZE-DEBUG] About to finalize videoDBID=\(writerState.videoDBID), writerState.frameCount=\(writerState.frameCount), encoderFrameCount=\(encoderFrameCount)", category: .app)
 
-        _ = try await writerState.writer.finalize()
+        if !writerState.isFileFinalized {
+            _ = try await writerState.writer.finalize()
+            writerState.isFileFinalized = true
+        }
         let fileSize = await writerState.writer.currentFileSize
         try await services.database.markVideoFinalized(id: writerState.videoDBID, frameCount: writerState.frameCount, fileSize: fileSize)
         Log.info("[FINALIZE-DEBUG] Marked videoDBID=\(writerState.videoDBID) as finalized with frameCount=\(writerState.frameCount), fileSize=\(fileSize) bytes", category: .app)
@@ -3044,12 +3316,11 @@ public actor AppCoordinator {
             // Enqueue any pending frames that weren't yet marked readable
             if !writerState.pendingFrames.isEmpty {
                 Log.debug("Enqueueing \(writerState.pendingFrames.count) pending frames after finalization", category: .app)
-                for bufferedFrame in writerState.pendingFrames {
-                    try await services.database.markFrameReadable(frameID: bufferedFrame.frameID)
-                    recordReadableFrameProgress(at: Date())
-                    try await processingQueue.enqueue(frameID: bufferedFrame.frameID)
-                }
-                writerState.pendingFrames = []
+                try await publishReadableFrames(
+                    &writerState,
+                    flushedCount: Int.max, // the whole file is on disk
+                    processingQueue: processingQueue
+                )
             }
 
             // Trigger segment-level video rewrites for any p=5 frames now that the file is finalized.
@@ -3057,7 +3328,45 @@ public actor AppCoordinator {
         }
     }
 
+    /// Marks flushed frames readable and queues them for OCR, oldest first.
+    ///
+    /// A frame leaves `pendingFrames` only after both writes succeed, so a database error is retried
+    /// with the next frame. A frame that can no longer be queued (deleted, or already handled) is
+    /// dropped instead, so it cannot hold back the frames behind it.
+    private func publishReadableFrames(
+        _ writerState: inout VideoWriterState,
+        flushedCount: Int,
+        processingQueue: FrameProcessingQueue
+    ) async throws {
+        while let pendingFrame = writerState.pendingFrames.first,
+              pendingFrame.frameIndexInSegment < flushedCount {
+            do {
+                try await services.database.markFrameReadable(frameID: pendingFrame.frameID)
+                try await processingQueue.enqueue(frameID: pendingFrame.frameID)
+                recordReadableFrameProgress(at: Date())
+            } catch {
+                guard await isNoLongerEligibleForOCR(frameID: pendingFrame.frameID) else { throw error }
+                Log.warning(
+                    "[Pipeline] Frame \(pendingFrame.frameID) can no longer be queued for OCR; skipping it",
+                    category: .app
+                )
+            }
+            writerState.pendingFrames.removeFirst()
+        }
+    }
+
+    /// True only when the database confirms it. A failed lookup means "unknown", so the frame is kept.
+    private func isNoLongerEligibleForOCR(frameID: Int64) async -> Bool {
+        guard let statuses = try? await services.database.getFrameProcessingStatuses(frameIDs: [frameID]) else {
+            return false
+        }
+        // 0 = pending, 4 = not yet readable. A missing row means the frame was deleted.
+        guard let status = statuses[frameID] else { return true }
+        return status != 0 && status != 4
+    }
+
     private func resetUnexpectedRecordingProgressTracking() {
+        recordingFailureStreak = 0
         unexpectedRecordingStopCounters = UnexpectedRecordingStopCounters()
     }
 
@@ -5116,7 +5425,8 @@ public actor AppCoordinator {
             isRunning: isRunning,
             framesProcessed: totalFramesProcessed,
             errors: totalErrors,
-            startTime: pipelineStartTime
+            startTime: pipelineStartTime,
+            isInterrupted: statusHolder.status.isInterrupted
         )
     }
 
@@ -6071,6 +6381,8 @@ public struct PipelineStatus: Sendable {
     public let framesProcessed: Int
     public let errors: Int
     public let startTime: Date?
+    /// Recording is still on, but recent frames could not be saved and Retrace is retrying.
+    public var isInterrupted: Bool = false
 }
 
 public struct CleanupResult: Sendable {
