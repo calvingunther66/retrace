@@ -204,7 +204,7 @@ retrace/
 │   └── validate_darkwake_watchdog.sh # Automated darkwake watchdog regression validation
 │
 ├── Sources/                     # Standalone executables
-│   ├── RetraceCLI/              # retrace-cli: AI search/indexing harness (search, ask-plan, ask-local, memory, ai-context, bench, index-bench, rebuild-vectors, vector-status, ask) + export (privacy-filtered input events + frames) and frame-image; snapshot-DB only
+│   ├── RetraceCLI/              # retrace-cli: AI search/indexing harness (search, ask-plan, ask-local, memory, ai-context, bench, index-bench, rebuild-vectors, vector-status, ask) + export (privacy-filtered input events + frames) and frame-image; snapshot-DB only, except shared-copy (read-only source, writes a copy the official app can also open)
 │   ├── ArchiveSpikeRunner/      # Runs the archive spike against a scratch DB copy (refuses the live store)
 │   ├── QueryRewindApps/
 │   └── TestMostRecentFrame/

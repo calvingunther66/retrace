@@ -13,6 +13,7 @@ Database/
 ├── ReadConnectionSupport.swift # Read-only connection factory, pool, and in-memory shared-connection bridge
 ├── FTSManager.swift           # FTSProtocol implementation
 ├── Schema.swift               # Table definitions
+├── SharedSchemaCopy.swift     # Copy of a database rolled back to V19, the last schema shared with the official app (retrace-cli shared-copy)
 ├── Migrations/
 │   ├── MigrationRunner.swift  # Run migrations in order
 │   ├── V1_InitialSchema.swift # Initial schema migration
@@ -54,6 +55,7 @@ Database/
     ├── OCRPipelineTests.swift
     ├── QueryBuilderTests.swift
     ├── SemanticIndexRetryStatusTests.swift  # status-5 restore after failed attempts + V23 telemetry round-trip, per-frame propagated description rows on a real SQLite
+    ├── SharedSchemaCopyTests.swift          # Fork and official layouts -> shared V19 -> this app again; refusals leave files alone
     ├── SemanticPendingSelectionTests.swift  # selectPending equals the sorted query it replaced; every tier seeks the index
     ├── InputEventTests.swift                # V24 schema/idempotence, round trip, secure-field refusal, strict-pre/down/post linking, FK SET NULL, retention, export frame facts
     └── TestLogger.swift

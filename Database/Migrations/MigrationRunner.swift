@@ -26,8 +26,8 @@ actor MigrationRunner {
 
     // MARK: - Public Methods
 
-    /// Run all pending migrations
-    func runMigrations() async throws {
+    /// Run all pending migrations, optionally stopping after `lastVersion`.
+    func runMigrations(through lastVersion: Int = .max) async throws {
         // Refuse a database written by a newer build BEFORE anything (including the bookkeeping
         // table creation below) can touch it. Throws `DatabaseSchemaError.schemaNewerThanApp`.
         try Self.checkSchemaCompatibility(db: db)
@@ -42,7 +42,7 @@ actor MigrationRunner {
         let migrations = getAllMigrations()
 
         // Run migrations that haven't been applied yet
-        for migration in migrations where migration.version > currentVersion {
+        for migration in migrations where migration.version > currentVersion && migration.version <= lastVersion {
             try await runMigration(migration)
         }
     }
