@@ -6,7 +6,7 @@ import Shared
 /// Segment writer with write-ahead logging
 ///
 /// Features:
-/// - Writes raw frames to WAL before encoding (crash-safe)
+/// - Persists original pixels in a losslessly compressed WAL before encoding (crash-safe)
 /// - Encoder writes frames incrementally to video file
 /// - WAL enables crash recovery - frames can be re-encoded from WAL on restart
 /// - Video file becomes readable only after finalize(), but WAL ensures no data loss
@@ -39,6 +39,8 @@ public actor IncrementalSegmentWriter: SegmentWriter {
     private let walManager: WALManager
 
     private var walSession: WALSession?
+    /// Compression time already excluded from the reported WAL write latency.
+    private var walCompressionMs: Double = 0
     private var encoderInitialized = false
     private var cancelled = false
     private var lastFrameTime: Date?
@@ -74,7 +76,7 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         // Track I/O latency for storage health monitoring
         let writeStart = CFAbsoluteTimeGetCurrent()
 
-        // STEP 1: Write to WAL first (crash-safe persistence)
+        // STEP 1: Persist a lossless WAL record first (crash-safe persistence)
         // This is the critical durability guarantee - frames are safe even if app crashes
         if walSession == nil {
             let session = try await walManager.createSession(videoID: segmentID)
@@ -86,8 +88,12 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         walSession = session
         walFrameCount += 1
 
-        // Record write latency for health monitoring
-        let walLatencyMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
+        // Record write latency for health monitoring. Compression is CPU time, not disk
+        // time, so exclude it or a busy CPU would be reported as a slow drive.
+        let walElapsedMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
+        let totalCompressionMs = await walManager.compressionStatistics(videoID: segmentID)?.compressionMilliseconds ?? 0
+        let walLatencyMs = max(0, walElapsedMs - (totalCompressionMs - walCompressionMs))
+        walCompressionMs = totalCompressionMs
         StorageHealthMonitor.shared.recordWriteLatency(walLatencyMs)
 
         // STEP 2: Initialize encoder on first frame
@@ -163,6 +169,12 @@ public actor IncrementalSegmentWriter: SegmentWriter {
 
         // Clean up WAL - video is now complete and playable
         if let session = walSession {
+            if let stats = await walManager.compressionStatistics(videoID: segmentID) {
+                Log.info(
+                    "[WAL-Compression] segment=\(segmentID.value) frames=\(stats.frameCount) rawBytes=\(stats.rawBytes) storedBytes=\(stats.storedBytes) compressionMs=\(String(format: "%.1f", stats.compressionMilliseconds))",
+                    category: .storage
+                )
+            }
             try await walManager.finalizeSession(session)
         }
 

@@ -267,7 +267,7 @@ retrace/
 │   ├── GeneratorCachePolicy.swift # Idle/LRU eviction for AVAssetImageGenerator caches
 │   ├── StorageModuleError.swift # Storage-local error cases
 │   ├── Audio/                   # AudioSegmentWriter (dormant, audio not wired in)
-│   ├── FileManager/             # DirectoryManager (chunks layout), StorageHealthMonitor
+│   ├── FileManager/             # DirectoryManager (chunks layout), StorageHealthMonitor, TemporaryVideoLink (scoped .mp4 reader links)
 │   ├── VideoEncoder/            # HEVC video encoding
 │   ├── WAL/                     # Write-Ahead Log (WALManager, RecoveryManager)
 │   └── Tests/
