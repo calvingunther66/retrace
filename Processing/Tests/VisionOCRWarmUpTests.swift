@@ -39,7 +39,7 @@ final class VisionOCRWarmUpTests: XCTestCase {
                 }
             }
             // Let every caller pile onto the in-flight probe before it completes.
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(for: .milliseconds(100), clock: .continuous)
             XCTAssertTrue(warmUp.isWarming)
             await counter.release()
 
@@ -108,7 +108,7 @@ final class VisionOCRWarmUpTests: XCTestCase {
                 return .failed
             }
         }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try? await Task.sleep(for: .milliseconds(100), clock: .continuous)
         warmUp.reset()
         await counter.release()
         _ = await stale.value

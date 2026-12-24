@@ -1483,7 +1483,7 @@ final class CaptureInputEventSchedulingTests: XCTestCase {
     }
 
     private func sleep(_ milliseconds: UInt64) async throws {
-        try await Task.sleep(nanoseconds: milliseconds * 1_000_000)
+        try await Task.sleep(for: .milliseconds(milliseconds), clock: .continuous)
     }
 
     func testMouseDownForcesAnImmediateCaptureAndReportsTheStoredFramesExactTimestamp() async throws {

@@ -26,16 +26,25 @@ import Foundation
 /// frame; requiring consecutive failures (any success resets the counter)
 /// distinguishes "Vision is globally wedged" (every call hangs) from
 /// "one frame was unusually slow" (rare, self-resolving).
+///
+/// It also trips after `errorThreshold` consecutive *errors*. Vision can get stuck so that
+/// every call returns at once with the same internal error (seen in production:
+/// `CRImageReaderError 1` for six days, until relaunch). That leaks nothing, but without a
+/// pause every new frame spends its retries and is marked failed.
 final class OCRCircuitBreaker: @unchecked Sendable {
     private let lock = NSLock()
     private var consecutiveTimeouts = 0
+    private var consecutiveErrors = 0
     private var tripped = false
 
     let threshold: Int
+    let errorThreshold: Int
 
-    init(threshold: Int = 2) {
+    init(threshold: Int = 2, errorThreshold: Int = 10) {
         precondition(threshold >= 1, "threshold must be at least 1")
+        precondition(errorThreshold >= 1, "errorThreshold must be at least 1")
         self.threshold = threshold
+        self.errorThreshold = errorThreshold
     }
 
     /// Whether the breaker has tripped, i.e. new Vision calls are being refused
@@ -53,12 +62,25 @@ final class OCRCircuitBreaker: @unchecked Sendable {
         return consecutiveTimeouts
     }
 
-    /// Call after a Vision request completes (successfully or with a
-    /// non-timeout error) -- resets the consecutive-timeout streak.
+    /// Call after a Vision request succeeds -- resets both streaks.
     func recordSuccess() {
         lock.lock()
         defer { lock.unlock() }
         consecutiveTimeouts = 0
+        consecutiveErrors = 0
+    }
+
+    /// Call after a Vision request returns an error. Returning at all shows Vision is not hung,
+    /// so this ends the timeout streak. Returns true if this call is the one that trips the breaker.
+    @discardableResult
+    func recordError() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        consecutiveTimeouts = 0
+        consecutiveErrors += 1
+        guard !tripped, consecutiveErrors >= errorThreshold else { return false }
+        tripped = true
+        return true
     }
 
     /// Call after a Vision request's watchdog fires. Returns true if this
@@ -96,6 +118,7 @@ final class OCRCircuitBreaker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         consecutiveTimeouts = 0
+        consecutiveErrors = 0
         tripped = false
     }
 }
