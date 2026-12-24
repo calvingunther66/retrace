@@ -5,6 +5,53 @@ import XCTest
 
 @MainActor
 final class QuitConfirmationPresentationTests: XCTestCase {
+    private func quitEvent(reason: OSType? = nil, asAttribute: Bool = true) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEQuitApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        if let reason {
+            let descriptor = NSAppleEventDescriptor(enumCode: reason)
+            if asAttribute {
+                event.setAttribute(descriptor, forKeyword: kAEQuitReason)
+            } else {
+                event.setParam(descriptor, forKeyword: kAEQuitReason)
+            }
+        }
+        return event
+    }
+
+    func testSystemQuitSkipsConfirmation() {
+        for reason in [kAEShutDown, kAERestart, kAEReallyLogOut] {
+            XCTAssertTrue(AppDelegate.isSystemQuit(quitEvent(reason: reason)))
+            XCTAssertTrue(AppDelegate.isSystemQuit(quitEvent(reason: reason, asAttribute: false)))
+        }
+    }
+
+    func testManualAndUnrecognizedQuitsStillAsk() {
+        XCTAssertFalse(AppDelegate.isSystemQuit(nil))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent()))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent(reason: kAEQuitAll)))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent(reason: 123)))
+    }
+
+    func testCancelledShutdownStopsSkippingConfirmation() {
+        let announcedAt = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(AppDelegate.isSystemPoweringOff(
+            quitEvent: nil, announcedAt: announcedAt, now: announcedAt.addingTimeInterval(5)
+        ))
+        let later = announcedAt.addingTimeInterval(AppDelegate.systemPowerOffAnnouncementLifetime)
+        XCTAssertFalse(AppDelegate.isSystemPoweringOff(quitEvent: nil, announcedAt: announcedAt, now: later))
+        XCTAssertFalse(AppDelegate.isSystemPoweringOff(quitEvent: quitEvent(), announcedAt: announcedAt, now: later))
+        // A slow but real shutdown is still recognised by its quit event.
+        XCTAssertTrue(AppDelegate.isSystemPoweringOff(
+            quitEvent: quitEvent(reason: kAEShutDown), announcedAt: announcedAt, now: later
+        ))
+    }
+
     func testDashboardCloseSideEffectsRunWhenAppIsNotTerminating() {
         XCTAssertTrue(
             DashboardWindowController.shouldPerformCloseSideEffects(
@@ -133,7 +180,7 @@ final class QuitConfirmationPresentationTests: XCTestCase {
         )
     }
 
-    func testTerminateActionFlushesImmediatelyWhenFlushInProgress() {
+    func testTerminateActionWaitsForFlushInProgress() {
         XCTAssertEqual(
             AppDelegate.terminateAction(
                 systemIsPoweringOff: true,
@@ -141,7 +188,7 @@ final class QuitConfirmationPresentationTests: XCTestCase {
                 isTerminationDecisionInProgress: false,
                 bypassQuitConfirmationPromptOnce: false
             ),
-            .terminateNow
+            .waitForInFlightFlush
         )
     }
 

@@ -4236,9 +4236,8 @@ public struct OnboardingView: View {
             return .failed
         }
 
-        let safeStdout = stdout.isEmpty ? "<empty>" : stdout
         Log.info(
-            "[OnboardingView] AppleScript preflight success bundle=\(bundleID), script=\(scriptLabel), mode=\(mode), elapsedMs=\(String(format: "%.1f", elapsedMs)), stdout=\(safeStdout)",
+            "[OnboardingView] AppleScript preflight success bundle=\(bundleID), script=\(scriptLabel), mode=\(mode), elapsedMs=\(String(format: "%.1f", elapsedMs)), stdoutLength=\(stdout.count)",
             category: .ui
         )
         return .granted

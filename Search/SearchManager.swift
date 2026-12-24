@@ -82,6 +82,11 @@ public actor SearchManager: SearchProtocol {
         return try await performSearch(query: query, matchAny: true)
     }
 
+    /// FTS5 error text can quote the query ("syntax error near ..."), so only the error's identity is logged.
+    private static func logLabel(for error: Error) -> String {
+        (error as? any RetraceError)?.errorCode ?? String(describing: type(of: error))
+    }
+
     private func performSearch(query: SearchQuery, matchAny: Bool) async throws -> SearchResults {
         guard isInitialized else {
             Log.error("[SearchManager] Search attempted before search manager is initialized", category: .search)
@@ -95,7 +100,7 @@ public actor SearchManager: SearchProtocol {
         if !validationErrors.isEmpty {
             let reason = validationErrors.first?.message ?? "Invalid query"
             let error = SearchError.invalidQuery(reason: reason)
-            Log.warning("[SearchManager] Invalid search query '\(query.text)': \(reason)", category: .search)
+            Log.warning("[SearchManager] Invalid search query (length=\(query.text.count)): \(reason)", category: .search)
             throw error
         }
 
@@ -104,7 +109,8 @@ public actor SearchManager: SearchProtocol {
 
         // Build FTS query
         let searchableColumnsFTSQuery = Self.buildScopedFTSQuery(for: parsed, matchAny: matchAny)
-        Log.debug("[SearchManager] Raw query: '\(query.text)' → FTS query: '\(searchableColumnsFTSQuery)' | terms: \(parsed.searchTerms) | phrases: \(parsed.phrases) | excluded: \(parsed.excludedTerms)", category: .search)
+        // Never log what was searched for: queries are as private as the screen text they match.
+        Log.debug("[SearchManager] Parsed query: length=\(query.text.count), terms=\(parsed.searchTerms.count), phrases=\(parsed.phrases.count), excluded=\(parsed.excludedTerms.count)", category: .search)
 
         // Build filters
         var filters = query.filters
@@ -152,7 +158,7 @@ public actor SearchManager: SearchProtocol {
                 offset: query.offset
             )
         } catch {
-            Log.warning("[SearchManager] OCR FTS search failed for query '\(searchableColumnsFTSQuery)', returning no OCR matches: \(error.localizedDescription)", category: .search)
+            Log.warning("[SearchManager] OCR FTS search failed (queryLength=\(query.text.count)), returning no OCR matches: \(Self.logLabel(for: error))", category: .search)
             ftsMatches = []
         }
 
@@ -176,7 +182,7 @@ public actor SearchManager: SearchProtocol {
                 )
             } catch {
                 // Semantic index is an additive enhancement — never let it break OCR search.
-                Log.warning("[SearchManager] Semantic search failed, continuing with OCR-only results: \(error.localizedDescription)", category: .search)
+                Log.warning("[SearchManager] Semantic search failed, continuing with OCR-only results: \(Self.logLabel(for: error))", category: .search)
                 semanticMatches = []
             }
         }
@@ -254,7 +260,7 @@ public actor SearchManager: SearchProtocol {
                 // ⚠️ RELEASE 2 ONLY - Use simple matched text extraction for Release 1
                 let matchedText = match.snippet.components(separatedBy: " ").prefix(5).joined(separator: " ")
 
-                Log.debug("[SearchManager] Creating SearchResult: frameID=\(match.frameID.value), videoID=\(match.videoID.value), frameIndex=\(match.frameIndex), snippet='\(match.snippet.prefix(50))...', matchSource=\(matchSource)", category: .search)
+                Log.debug("[SearchManager] Creating SearchResult: frameID=\(match.frameID.value), videoID=\(match.videoID.value), frameIndex=\(match.frameIndex), snippetLength=\(match.snippet.count), matchSource=\(matchSource)", category: .search)
 
                 let result = SearchResult(
                     id: match.frameID,
@@ -291,7 +297,7 @@ public actor SearchManager: SearchProtocol {
         totalSearches += 1
         searchTimes.append(Double(searchTimeMs))
 
-        Log.searchQuery(query: query.text, resultCount: filteredResults.count, timeMs: searchTimeMs)
+        Log.info("[SearchManager] Search (queryLength=\(query.text.count)) returned \(filteredResults.count) results in \(searchTimeMs)ms", category: .search)
 
         return SearchResults(
             query: query,
