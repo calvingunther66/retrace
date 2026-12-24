@@ -1584,6 +1584,11 @@ public actor AppCoordinator {
             Task { await self?.handleStorageVolumeMounted(notification) }
         }
         storageHealthObserverTokens.append(mounted)
+
+        let forceRestartSemantic = center.addObserver(forName: Notification.Name("forceRestartSemanticIndexing"), object: nil, queue: .main) { [weak self] _ in
+            Task { await self?.forceRestartSemanticIndexer(resetFailedFrames: true) }
+        }
+        storageHealthObserverTokens.append(forceRestartSemantic)
     }
 
     private func stopStorageHealthNotifications() {
