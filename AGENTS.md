@@ -205,6 +205,7 @@ retrace/
 │
 ├── Sources/                     # Standalone executables
 │   ├── RetraceCLI/              # retrace-cli: AI search/indexing harness (search, ask-plan, ask-local, memory, ai-context, bench, index-bench, rebuild-vectors, vector-status, ask) + export (privacy-filtered input events + frames) and frame-image; snapshot-DB only
+│   ├── ArchiveSpikeRunner/      # Runs the archive spike against a scratch DB copy (refuses the live store)
 │   ├── QueryRewindApps/
 │   └── TestMostRecentFrame/
 │
@@ -310,6 +311,15 @@ retrace/
 │   ├── OpenRouter/              # OpenRouter-backed semantic indexing pipeline (OpenRouterClient, DescriptionSalvageParser: tolerant per-entry parser for truncated/odd vision replies)
 │   └── Tests/
 │
+├── Archive/                     # Spike, off by default (`archiveEnabled`): compresses old frames into iCloud Drive buckets + on-device recall. Never deletes local data on its own
+│   ├── ArchiveManager.swift     # Select → compress → upload → index loop; gated reclaimLocalStorage (no callers)
+│   ├── ArchiveCompressor.swift  # Bucket manifest + thumbnails, gzip
+│   ├── ArchiveCloudStore.swift  # Plain-file bucket storage under iCloud Drive
+│   ├── ArchiveRecall.swift      # Search over bucket embeddings
+│   ├── ArchiveTypes.swift       # Config and manifest types
+│   ├── SemanticIndex/           # EmbeddingService, BucketSummarizer
+│   └── Tests/
+│
 ├── Export/                      # Privacy-filtered input-event + frame export (used by retrace-cli only)
 │   ├── AGENTS.md
 │   ├── ExportDenyList.swift     # retrace_mcp.toml [privacy] parser + matching
@@ -392,6 +402,7 @@ retrace/
 | **PROCESSING** | `Processing/` | `Processing/AGENTS.md` | Vision OCR, Accessibility API (no audio transcription yet)         |
 | **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking, Cognitive Memory System (dense vector search, entity mesh, episodic clustering, multi-hop reasoning) |
 | **EXPORT**     | `Export/`     | `Export/AGENTS.md`     | Privacy-filtered input-event + frame export for `retrace-cli export` |
+| **ARCHIVE**    | `Archive/`    | —                      | iCloud archive tier spike, off by default                          |
 | **MIGRATION**  | `Migration/`  | `Migration/AGENTS.md`  | Import from Rewind AI (Rewind only, others planned)                |
 | **APP**        | `App/`        | —                      | Coordinator, DI container, data adapter, lifecycle management      |
 | **UI**         | `UI/`         | `UI/AGENTS.md`         | SwiftUI interface (timeline, dashboard, settings, search)          |

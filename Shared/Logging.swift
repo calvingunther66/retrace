@@ -28,6 +28,7 @@ public enum Log {
         case search = "Search"
         case migration = "Migration"
         case ui = "UI"
+        case archive = "Archive"
         case trace = "Trace"
 
         fileprivate var logger: Logger {

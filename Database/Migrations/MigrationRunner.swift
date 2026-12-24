@@ -120,7 +120,8 @@ actor MigrationRunner {
             V22_MemoryEntityTypeScopedUniqueness(),
             V23_SemanticRequestTelemetry(),
             V24_InputEvents(),
-            V25_SemanticQueueIndex()
+            V25_SemanticQueueIndex(),
+            V26_ArchiveTier()
         ]
     }
 

@@ -36,8 +36,10 @@ Database/
 │   ├── V19_FrameEncodedAt.swift
 │   ├── V23_SemanticRequestTelemetry.swift  # nullable per-request telemetry columns on semantic_index_requests (V20-V22 not listed above)
 │   ├── V24_InputEvents.swift      # input_event + input_event_ax tables, frame.displayId (idempotent; MigrationSafetyTests re-runs the latest migration)
-│   └── V25_SemanticQueueIndex.swift # idx_frame_semantic_queue for tier-by-tier selection in SemanticIndexQueries.selectPending
+│   ├── V25_SemanticQueueIndex.swift # idx_frame_semantic_queue for tier-by-tier selection in SemanticIndexQueries.selectPending
+│   └── V26_ArchiveTier.swift      # archive_bucket, archive_membership, archive_embedding (spike; tables stay empty unless the archive tier is enabled)
 ├── Queries/
+│   ├── ArchiveQueries.swift   # Archive tier candidates, buckets, membership, embeddings
 │   ├── FrameQueries.swift     # Frame CRUD operations
 │   ├── SegmentQueries.swift   # Segment CRUD operations
 │   ├── InputEventQueries.swift # Input events: batch insert, timestamp-based pre/down/post frame linking, fetch, export frame facts, retention delete

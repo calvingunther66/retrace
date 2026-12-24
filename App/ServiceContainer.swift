@@ -6,6 +6,7 @@ import Capture
 import Processing
 import Search
 import Migration
+import Archive
 import SQLCipher
 
 /// Dependency injection container for all app services
@@ -31,6 +32,11 @@ public actor ServiceContainer {
     public let modelManager: ModelManager
     nonisolated public let onboardingManager: OnboardingManager
     public let retentionManager: RetentionManager
+    /// Spike: iCloud archive tier + on-device semantic recall. Disabled by
+    /// default (ArchiveConfig.default reads "archiveEnabled", defaulting to
+    /// false) -- inert unless a developer explicitly turns it on.
+    public let archiveManager: ArchiveManager
+    public let archiveRecall: ArchiveRecall
     public let semanticIndexer: SemanticIndexer
     public var dataAdapter: DataAdapter?
     public var processingQueue: FrameProcessingQueue?
@@ -149,6 +155,14 @@ public actor ServiceContainer {
             search: search
         )
 
+        // Archive tier (spike): disabled by default, see ArchiveConfig.default
+        self.archiveManager = ArchiveManager(
+            database: database,
+            storage: storage,
+            config: .default
+        )
+        self.archiveRecall = ArchiveRecall(database: database, config: .default)
+
         // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
         self.semanticIndexer = SemanticIndexer(
             database: database,
@@ -237,6 +251,14 @@ public actor ServiceContainer {
             storage: storage,
             search: search
         )
+
+        // Archive tier (spike): disabled by default, see ArchiveConfig.default
+        self.archiveManager = ArchiveManager(
+            database: database,
+            storage: storage,
+            config: .default
+        )
+        self.archiveRecall = ArchiveRecall(database: database, config: .default)
 
         // AI visual semantic indexer (opt-in; enabled state read from Settings at loop start)
         self.semanticIndexer = SemanticIndexer(
@@ -405,6 +427,10 @@ public actor ServiceContainer {
 
         // 10b. AI visual semantic indexing is retired (unreliable provider, rate caps, never read by Ask AI):
         // the indexer is intentionally not started. Existing descriptions stay in the database.
+
+        // 11. Start archive manager (no-op unless archiveEnabled is set -- see ArchiveConfig.default)
+        await archiveManager.start()
+        Log.info("✓ Archive manager started", category: .app)
 
         // Capture is initialized when startCapture() is called
 
@@ -724,6 +750,10 @@ public actor ServiceContainer {
         await retentionManager.stop()
         Log.info("✓ Retention manager stopped", category: .app)
 
+        // Stop archive manager
+        await archiveManager.stop()
+        Log.info("✓ Archive manager stopped", category: .app)
+
         // Stop semantic indexer
         await semanticIndexer.stop()
         Log.info("✓ Semantic indexer stopped", category: .app)
@@ -889,6 +919,23 @@ extension SearchConfig {
             semanticSearchEnabled: false,  // Semantic search disabled
             defaultResultLimit: 50,
             minimumRelevanceScore: 0.1
+        )
+    }
+}
+
+extension ArchiveConfig {
+    /// Spike default: OFF unless a developer explicitly opts in via
+    /// UserDefaults (never exposed in Settings UI for this prototype).
+    public static var `default`: ArchiveConfig {
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let enabled = defaults.bool(forKey: "archiveEnabled")
+        let ageThresholdDays = defaults.object(forKey: "archiveAgeThresholdDays") as? Int ?? 365
+
+        return ArchiveConfig(
+            ageThresholdDays: ageThresholdDays,
+            cloudRootPath: ArchiveConfig.defaultCloudRootPath,
+            enabled: enabled,
+            maxFramesPerRun: 5000
         )
     }
 }
