@@ -22,7 +22,7 @@ public class DeeplinkHandler: ObservableObject {
 
         switch route {
         case let .search(query, timestamp, appBundleID):
-            Log.info("[DeeplinkHandler] Navigating to search: query=\(query ?? "nil"), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")", category: .ui)
+            Log.info("[DeeplinkHandler] Navigating to search: queryLength=\(query?.count ?? 0), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")", category: .ui)
         case let .timeline(timestamp):
             Log.info("[DeeplinkHandler] Navigating to timeline: timestamp=\(String(describing: timestamp))", category: .ui)
         case .ask:
@@ -38,7 +38,7 @@ public class DeeplinkHandler: ObservableObject {
         }
 
         guard let host = url.host else {
-            Log.warning("[DeeplinkHandler] No host in URL: \(url)", category: .ui)
+            Log.warning("[DeeplinkHandler] No host in URL: length=\(url.absoluteString.count)", category: .ui)
             return nil
         }
 
@@ -134,6 +134,15 @@ public enum DeeplinkRoute: Equatable {
     case search(query: String?, timestamp: Date?, appBundleID: String?)
     case timeline(timestamp: Date?)
     case ask(question: String)
+
+    /// Names the route without what was searched for or asked, so it is safe to log.
+    var logName: String {
+        switch self {
+        case .search: return "search"
+        case .timeline: return "timeline"
+        case .ask: return "ask"
+        }
+    }
 
     public static func == (lhs: DeeplinkRoute, rhs: DeeplinkRoute) -> Bool {
         switch (lhs, rhs) {

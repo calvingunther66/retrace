@@ -6386,7 +6386,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
                 commentSearchError = append ? "Could not load more comments." : "Could not search comments."
                 isSearchingComments = false
-                Log.error("[Comments] Failed to search comments: \(error)", category: .ui)
+                Log.error("[Comments] Failed to search comments (queryLength=\(query.count)): \((error as? any RetraceError)?.errorCode ?? String(describing: type(of: error)))", category: .ui)
             }
         }
     }
@@ -8318,7 +8318,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         }()
 
         Log.info(
-            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), query=\(normalizedQuery ?? "nil"), app=\(normalizedAppBundleID ?? "nil")",
+            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), queryLength=\(normalizedQuery?.count ?? 0), app=\(normalizedAppBundleID ?? "nil")",
             category: .ui
         )
         openSearchOverlay()
@@ -8339,7 +8339,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         searchViewModel.searchQuery = normalizedQuery
         searchViewModel.submitSearch(trigger: "deeplink:\(source)")
-        Log.info("[SearchDeeplink][\(deeplinkID)] submitted query='\(normalizedQuery)' app=\(normalizedAppBundleID ?? "nil")", category: .ui)
+        Log.info("[SearchDeeplink][\(deeplinkID)] submitted queryLength=\(normalizedQuery.count) app=\(normalizedAppBundleID ?? "nil")", category: .ui)
     }
 
     /// Ask-AI deeplink: open the overlay, put the question in the box, and run the AI answer with result export.
@@ -9470,7 +9470,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         df.timeZone = .current
-        Log.info("[SearchNavigation] Navigating to search result: frameID=\(frameID.stringValue), timestamp=\(df.string(from: timestamp)) (epoch: \(timestamp.timeIntervalSince1970)), query='\(highlightQuery)'", category: .ui)
+        Log.info("[SearchNavigation] Navigating to search result: frameID=\(frameID.stringValue), timestamp=\(df.string(from: timestamp)) (epoch: \(timestamp.timeIntervalSince1970)), queryLength=\(highlightQuery.count)", category: .ui)
 
         // First, try to find a frame with this ID in our current data
         if let index = frames.firstIndex(where: { $0.frame.id == frameID }) {
@@ -11246,9 +11246,9 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         let opened = NSWorkspace.shared.open(url)
         if opened {
-            Log.info("[URLBoundingBox] Opened URL in browser: \(box.url)", category: .ui)
+            Log.info("[URLBoundingBox] Opened URL in browser: urlLength=\(box.url.count)", category: .ui)
         } else {
-            Log.warning("[URLBoundingBox] Failed to open URL in browser: \(box.url)", category: .ui)
+            Log.warning("[URLBoundingBox] Failed to open URL in browser: urlLength=\(box.url.count)", category: .ui)
         }
         return opened
     }
@@ -11264,7 +11264,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         Log.debug(
-            "[BrowserLinkOpen] start frameId=\(timelineFrame.frame.id.value) baseURL=\(urlString) videoCurrentTime=\(String(describing: timelineFrame.videoCurrentTime))",
+            "[BrowserLinkOpen] start frameId=\(timelineFrame.frame.id.value) baseURLLength=\(urlString.count) videoCurrentTime=\(String(describing: timelineFrame.videoCurrentTime))",
             category: .ui
         )
         let finalURLString = timestampedCurrentBrowserURLString(
@@ -11272,12 +11272,12 @@ public class SimpleTimelineViewModel: ObservableObject {
             videoCurrentTime: timelineFrame.videoCurrentTime
         )
         Log.debug(
-            "[BrowserLinkOpen] resolved frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
+            "[BrowserLinkOpen] resolved frameId=\(timelineFrame.frame.id.value) finalURLLength=\(finalURLString.count)",
             category: .ui
         )
         guard let finalURL = CapturedURLPolicy.webURL(finalURLString) else {
             Log.warning(
-                "[BrowserLinkOpen] invalid or non-web final URL frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
+                "[BrowserLinkOpen] invalid or non-web final URL frameId=\(timelineFrame.frame.id.value) finalURLLength=\(finalURLString.count)",
                 category: .ui
             )
             return false
@@ -11288,7 +11288,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard let browserApplicationURL = Self.hyperlinkBrowserApplicationURL(for: finalURL) else {
             let opened = NSWorkspace.shared.open(finalURL)
             if opened {
-                Log.info("[Timeline] Opened current browser URL via fallback dispatch: \(finalURLString)", category: .ui)
+                Log.info("[Timeline] Opened current browser URL via fallback dispatch: urlLength=\(finalURLString.count)", category: .ui)
                 DashboardViewModel.recordBrowserLinkOpened(
                     coordinator: coordinator,
                     source: "current_browser_url",
@@ -11296,7 +11296,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                     usedYouTubeTimestamp: usedYouTubeTimestamp
                 )
             } else {
-                Log.warning("[Timeline] Failed to open current browser URL: \(finalURLString)", category: .ui)
+                Log.warning("[Timeline] Failed to open current browser URL: urlLength=\(finalURLString.count)", category: .ui)
             }
             return true
         }
@@ -11310,12 +11310,12 @@ public class SimpleTimelineViewModel: ObservableObject {
                 guard let self else { return }
                 if let error {
                     Log.warning(
-                        "[Timeline] Failed to open current browser URL in explicit browser \(browserApplicationURL.path): \(finalURLString) | \(error.localizedDescription)",
+                        "[Timeline] Failed to open current browser URL in explicit browser \(browserApplicationURL.path): urlLength=\(finalURLString.count) | \(error.localizedDescription)",
                         category: .ui
                     )
                 } else {
                     Log.info(
-                        "[Timeline] Opened current browser URL in explicit browser \(browserApplicationURL.path): \(finalURLString)",
+                        "[Timeline] Opened current browser URL in explicit browser \(browserApplicationURL.path): urlLength=\(finalURLString.count)",
                         category: .ui
                     )
                     DashboardViewModel.recordBrowserLinkOpened(
@@ -11352,7 +11352,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         pasteboard.clearContents()
         pasteboard.setString(finalURLString, forType: .string)
         showToast("Link copied")
-        Log.info("[Timeline] Copied current browser URL: \(finalURLString)", category: .ui)
+        Log.info("[Timeline] Copied current browser URL: urlLength=\(finalURLString.count)", category: .ui)
         return true
     }
 
@@ -11372,7 +11372,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         ) else {
             showToast("Couldn't find YouTube channel", icon: "exclamationmark.circle.fill")
             Log.warning(
-                "[Timeline] Failed to copy YouTube markdown link for frame \(timelineFrame.frame.id.value) url=\(context.urlString)",
+                "[Timeline] Failed to copy YouTube markdown link for frame \(timelineFrame.frame.id.value) urlLength=\(context.urlString.count)",
                 category: .ui
             )
             return false
@@ -11401,7 +11401,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         pasteboard.setString(markdown, forType: NSPasteboard.PasteboardType("net.daringfireball.markdown"))
         showToast("YouTube link copied")
         DashboardViewModel.recordTextCopy(coordinator: coordinator, text: markdown)
-        Log.info("[Timeline] Copied YouTube markdown link: \(markdown)", category: .ui)
+        Log.info("[Timeline] Copied YouTube markdown link: length=\(markdown.count)", category: .ui)
     }
 
     private func currentYouTubeMarkdownCopyContext() -> TimelineYouTubeLinkSupport.MarkdownCopyContext? {
@@ -11621,7 +11621,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard let browserApplicationURL = Self.hyperlinkBrowserApplicationURL(for: url) else {
             let opened = NSWorkspace.shared.open(url)
             if opened {
-                Log.info("[HyperlinkMap] Opened mapped hyperlink via fallback dispatch: \(resolvedURLString)", category: .ui)
+                Log.info("[HyperlinkMap] Opened mapped hyperlink via fallback dispatch: urlLength=\(resolvedURLString.count)", category: .ui)
                 DashboardViewModel.recordBrowserLinkOpened(
                     coordinator: coordinator,
                     source: "in_page_url_hyperlink",
@@ -11629,7 +11629,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                     usedYouTubeTimestamp: false
                 )
             } else {
-                Log.warning("[HyperlinkMap] Failed to open mapped hyperlink: \(resolvedURLString)", category: .ui)
+                Log.warning("[HyperlinkMap] Failed to open mapped hyperlink: urlLength=\(resolvedURLString.count)", category: .ui)
             }
             return opened
         }
@@ -11641,12 +11641,12 @@ public class SimpleTimelineViewModel: ObservableObject {
         NSWorkspace.shared.open([url], withApplicationAt: browserApplicationURL, configuration: configuration) { _, error in
             if let error {
                 Log.warning(
-                    "[HyperlinkMap] Failed to open mapped hyperlink in explicit browser \(browserApplicationURL.path): \(resolvedURLString) | \(error.localizedDescription)",
+                    "[HyperlinkMap] Failed to open mapped hyperlink in explicit browser \(browserApplicationURL.path): urlLength=\(resolvedURLString.count) | \(error.localizedDescription)",
                     category: .ui
                 )
             } else {
                 Log.info(
-                    "[HyperlinkMap] Opened mapped hyperlink in explicit browser \(browserApplicationURL.path): \(resolvedURLString)",
+                    "[HyperlinkMap] Opened mapped hyperlink in explicit browser \(browserApplicationURL.path): urlLength=\(resolvedURLString.count)",
                     category: .ui
                 )
                 Task { @MainActor in
@@ -11690,7 +11690,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             nodeID: match.nodeID
         )
         showToast("Link copied")
-        Log.info("[HyperlinkMap] Copied mapped hyperlink: \(resolvedURLString)", category: .ui)
+        Log.info("[HyperlinkMap] Copied mapped hyperlink: urlLength=\(resolvedURLString.count)", category: .ui)
         return true
     }
 
@@ -14837,7 +14837,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             baseTimestamp = currentTimestamp
         } else {
             baseTimestamp = Date()
-            Log.warning("[DateSearch] Relative '\(normalizedRelativeInput)' had no playhead timestamp; falling back to now", category: .ui)
+            Log.warning("[DateSearch] Relative input (length=\(normalizedRelativeInput.count)) had no playhead timestamp; falling back to now", category: .ui)
         }
 
         guard let resolvedDate = parsePlayheadRelativeDate(normalizedRelativeInput, relativeTo: baseTimestamp) else {
@@ -14879,7 +14879,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             baseTimestamp = currentTimestamp
         } else {
             baseTimestamp = Date()
-            Log.warning("[DateSearch] Same-day reference '\(normalizedInput)' had no playhead timestamp; falling back to now", category: .ui)
+            Log.warning("[DateSearch] Same-day reference (length=\(normalizedInput.count)) had no playhead timestamp; falling back to now", category: .ui)
         }
 
         let calendar = Calendar.current

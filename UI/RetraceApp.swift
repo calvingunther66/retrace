@@ -2854,7 +2854,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - URL Handling
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        Log.info("[AppDelegate] Received URLs: \(urls), isInitialized: \(isInitialized)", category: .app)
+        Log.info("[AppDelegate] Received URLs: count=\(urls.count), hosts=\(urls.map { $0.host ?? "nil" }), isInitialized: \(isInitialized)", category: .app)
         for url in urls {
             if isInitialized {
                 Task { @MainActor in
@@ -2862,7 +2862,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } else {
                 // Queue the URL to be processed after initialization
-                Log.info("[AppDelegate] Queuing deeplink for later: \(url)", category: .app)
+                Log.info("[AppDelegate] Queuing deeplink for later: host=\(url.host ?? "nil")", category: .app)
                 pendingDeeplinkURLs.append(url)
             }
         }
@@ -2887,7 +2887,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
         case let .search(query, timestamp, appBundleID):
-            Log.info("[AppDelegate] Opening search deeplink: query=\(query ?? "nil"), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")", category: .app)
+            Log.info("[AppDelegate] Opening search deeplink: queryLength=\(query?.count ?? 0), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")", category: .app)
             TimelineWindowController.shared.showSearch(
                 query: query,
                 timestamp: timestamp,
@@ -2909,11 +2909,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         guard let url = URL(string: rawValue) else {
-            Log.warning("[AppDelegate] Ignoring invalid \(Self.devDeeplinkEnvKey): \(rawValue)", category: .app)
+            Log.warning("[AppDelegate] Ignoring invalid \(Self.devDeeplinkEnvKey): length=\(rawValue.count)", category: .app)
             return false
         }
 
-        Log.info("[AppDelegate] Processing dev deeplink from env: \(url)", category: .app)
+        Log.info("[AppDelegate] Processing dev deeplink from env: host=\(url.host ?? "nil")", category: .app)
         handleDeeplink(url)
         return true
     }
@@ -2956,7 +2956,7 @@ private struct QuitConfirmationResult {
 extension RetraceApp {
     /// Handle URL scheme: retrace://
     func onOpenURL(_ url: URL) {
-        Log.info("[RetraceApp] Handling URL: \(url)", category: .app)
+        Log.info("[RetraceApp] Handling URL: host=\(url.host ?? "nil")", category: .app)
         // URL handling is done in ContentView via .onOpenURL
     }
 }

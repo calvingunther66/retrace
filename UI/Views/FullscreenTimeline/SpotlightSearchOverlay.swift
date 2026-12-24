@@ -324,7 +324,7 @@ public struct SpotlightSearchOverlay: View {
         }
         .onChange(of: viewModel.visibleResults.count) { _ in
             Log.info(
-                "\(searchLog) Results count changed: generation=\(viewModel.searchGeneration), isSearching=\(viewModel.isSearching), filteredCount=\(viewModel.visibleResults.count), totalCount=\(viewModel.results?.results.count ?? 0), query='\(viewModel.searchQuery)', committed='\(viewModel.committedSearchQuery)'",
+                "\(searchLog) Results count changed: generation=\(viewModel.searchGeneration), isSearching=\(viewModel.isSearching), filteredCount=\(viewModel.visibleResults.count), totalCount=\(viewModel.results?.results.count ?? 0), queryLength=\(viewModel.searchQuery.count), committedLength=\(viewModel.committedSearchQuery.count)",
                 category: .ui
             )
             if !viewModel.visibleResults.isEmpty {
@@ -336,7 +336,7 @@ public struct SpotlightSearchOverlay: View {
         }
         .onChange(of: viewModel.searchGeneration) { generation in
             Log.info(
-                "\(searchLog) searchGeneration changed to \(generation) (query='\(viewModel.searchQuery)', committed='\(viewModel.committedSearchQuery)', currentResults=\(viewModel.results?.results.count ?? 0))",
+                "\(searchLog) searchGeneration changed to \(generation) (queryLength=\(viewModel.searchQuery.count), committedLength=\(viewModel.committedSearchQuery.count), currentResults=\(viewModel.results?.results.count ?? 0))",
                 category: .ui
             )
         }
@@ -738,7 +738,7 @@ public struct SpotlightSearchOverlay: View {
 
     private func removeRecentEntry(_ entry: SearchViewModel.RecentSearchEntry) {
         viewModel.removeRecentSearchEntry(entry)
-        Log.info("\(searchLog)[\(overlaySessionID)] removed recent entry key=\(entry.key)", category: .ui)
+        Log.info("\(searchLog)[\(overlaySessionID)] removed recent entry queryLength=\(entry.query.count)", category: .ui)
     }
 
     private func dismissRecentEntriesPopoverByUser() {
@@ -1228,13 +1228,13 @@ public struct SpotlightSearchOverlay: View {
                 }
                 .onAppear {
                     Log.info(
-                        "\(searchLog) Results grid appear: generation=\(viewModel.searchGeneration), filteredCount=\(visibleResults.count), totalCount=\(viewModel.results?.results.count ?? 0), query='\(viewModel.searchQuery)', committed='\(viewModel.committedSearchQuery)'",
+                        "\(searchLog) Results grid appear: generation=\(viewModel.searchGeneration), filteredCount=\(visibleResults.count), totalCount=\(viewModel.results?.results.count ?? 0), queryLength=\(viewModel.searchQuery.count), committedLength=\(viewModel.committedSearchQuery.count)",
                         category: .ui
                     )
                 }
                 .onDisappear {
                     Log.info(
-                        "\(searchLog) Results grid disappear: generation=\(viewModel.searchGeneration), query='\(viewModel.searchQuery)', committed='\(viewModel.committedSearchQuery)'",
+                        "\(searchLog) Results grid disappear: generation=\(viewModel.searchGeneration), queryLength=\(viewModel.searchQuery.count), committedLength=\(viewModel.committedSearchQuery.count)",
                         category: .ui
                     )
                 }
@@ -1691,7 +1691,7 @@ public struct SpotlightSearchOverlay: View {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         df.timeZone = .current
-        Log.info("\(searchLog) Result selected: query='\(query)', frameID=\(result.frameID.stringValue), timestamp=\(df.string(from: result.timestamp)) (epoch: \(result.timestamp.timeIntervalSince1970)), segmentID=\(result.segmentID.stringValue), app=\(result.appName ?? "unknown")", category: .ui)
+        Log.info("\(searchLog) Result selected: queryLength=\(query.count), frameID=\(result.frameID.stringValue), timestamp=\(df.string(from: result.timestamp)) (epoch: \(result.timestamp.timeIntervalSince1970)), segmentID=\(result.segmentID.stringValue), app=\(result.appName ?? "unknown")", category: .ui)
 
         // Dismiss overlay WITHOUT clearing search state - user selected a result
         dismissOverlayPreservingSearch()

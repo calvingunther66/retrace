@@ -2145,7 +2145,7 @@ public class TimelineWindowController: NSObject {
         deeplinkSearchInvocationCounter += 1
         let invocationID = deeplinkSearchInvocationCounter
         Log.info(
-            "[DeeplinkSearch] Invocation #\(invocationID) source=\(source), query=\(query ?? "nil"), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")",
+            "[DeeplinkSearch] Invocation #\(invocationID) source=\(source), queryLength=\(query?.count ?? 0), timestamp=\(String(describing: timestamp)), app=\(appBundleID ?? "nil")",
             category: .ui
         )
 
