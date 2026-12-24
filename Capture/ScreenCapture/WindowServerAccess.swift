@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -10,6 +11,10 @@ struct WindowServerAccess: Sendable {
     var displayImage: @Sendable (CGDirectDisplayID) -> CGImage?
     /// Display bounds in global points; empty when the display is gone.
     var displayBounds: @Sendable (CGDirectDisplayID) -> CGRect
+    /// Process that owns the foreground app; only its windows may supply a frame's app and title.
+    var foregroundPID: @Sendable () async -> pid_t? = {
+        await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    }
 
     static let live = WindowServerAccess(
         onScreenWindows: {

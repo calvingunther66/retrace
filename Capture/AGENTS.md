@@ -35,7 +35,9 @@ Capture/
 │   ├── FrameDeduplicator.swift    # DeduplicationProtocol impl: sampled-pixel similarity (used in production)
 │   └── PerceptualHash.swift       # dHash helper; currently UNREFERENCED anywhere in the repo
 ├── Metadata/
-│   ├── AppInfoProvider.swift      # Frontmost app/window context (CGWindowList first, AX title fallback)
+│   ├── AppInfoProvider.swift      # Foreground app/window context (its CGWindowList window first, AX focused window fallback)
+│   ├── ForegroundWindowSelection.swift # Which window may supply frame metadata: foreground app only, no sharing indicator/automation helper
+│   ├── BrowserWindowMatcher.swift # Pure title + frame matching of a CGWindowList window to an AX window (unique or ambiguous)
 │   └── BrowserURLExtractor.swift  # Browser URL via AX, with BrowserURLAppleScriptCoordinator
 │                                  #   (cache, in-flight join, timeout/denied/syntax cooldowns)
 ├── AppleScriptHelper/
@@ -53,11 +55,13 @@ Capture/
 │   └── SystemAudio/SystemAudioCapture.swift   # ScreenCaptureKit audio-only stream
 └── Tests/                         # CaptureTests target (path: Capture/Tests)
     ├── AccessibilityInspectorTest.swift          # Interactive-only (skips unless RUN_INTERACTIVE_ACCESSIBILITY_INSPECTOR=1) + browser recognizer check
-    ├── BrowserURLAppleScriptCoordinatorTests.swift # Cache/cooldown/in-flight-join behavior, browser recognition, AX URL normalization
+    ├── BrowserURLAppleScriptCoordinatorTests.swift # Cache/cooldown/in-flight-join behavior, active-tab window selection script, browser recognition, AX URL normalization
+    ├── BrowserWindowMatcherTests.swift           # Window-scoped URL lookup: background, same-titled, moving and unidentified windows
     ├── CaptureBlockDetectionTests.swift          # loginwindow / screensaver capture-block reasons
     ├── CaptureTriggerSchedulingTests.swift       # Scheduler priorities, settle delay, refractory, click/window-change races; MouseClickMonitorTests
     ├── DeduplicationTests.swift                  # FrameDeduplicator similarity/keep rules, mouse-movement keep rule
     ├── DisplaySwitchAXRegistryTests.swift        # AX callback token registry: stale/garbage refcons are inert (use-after-free regression)
+    ├── ForegroundWindowSelectionTests.swift      # Foreground-only attribution on a recorded window list
     ├── ExcludedWindowMaskingTests.swift          # Real capture path with known windows/pixels: masking coverage, alpha/cover rule, dropped frames
     ├── InputEventAggregatorTests.swift           # Click/scroll/shortcut/typing rules, secure-input discard, key-name table
     ├── InputEventMonitorTests.swift              # Monitor flow with fake tap + context, privacy policy, real-CGEvent -> RawInputEvent conversion
@@ -130,7 +134,7 @@ Not a stream and not ScreenCaptureKit. Each `captureFrame(displayID:)` call:
    - excluded app bundle IDs (`CaptureConfig.excludedAppBundleIDs`)
    - private/incognito browser windows (`excludePrivateWindows`, `customPrivateWindowPatterns`; AXTitle markers via `PrivateWindowDetector`, browser private-mode AppleScript, and companion untitled windows of private-browser PIDs)
    - window-title substring rules (`redactWindowTitlePatterns`)
-   - browser URL substring rules (`redactBrowserURLPatterns`; fast path on title, then URL lookup)
+   - browser URL substring rules (`redactBrowserURLPatterns`; fast path on title, then a lookup of *that window's* URL; if the window cannot be identified, every window it could be is tested, so it is redacted rather than missed)
    - capture-block states: `loginwindow` or screensaver window visible (`captureBlockReason`), and session-locked / screensaver / display-asleep from `ScreenLockStateMonitor`. When blocked the capture returns `nil` (a skipped tick, logged once as `[CapturePause]`).
    - window list or display bounds unavailable while any exclusion rule is configured: also a blocked tick (`window-list-unavailable`), because "nothing excluded" would be a guess
 2. `captureWithFiltering`: no exclusions uses `CGDisplayCreateImage(displayID)`. With exclusions it first tries `CGImage(windowListFromArrayScreenBounds:)` over included layer-0 windows (only when nothing needs redaction); if that API fails it sets `arrayCaptureBroken` and permanently uses `captureWithMasking`. When redaction is needed (`forceMasking`) it takes the full-display image and replaces the **visible** (non-occluded) parts of redacted windows with a heavily blurred patch of the screen (`ExcludedWindowMasker`: blur radius 400 over the full region, plus a rounded border). Only layer-0 windows with alpha >= 1 count as covering a redacted window; window alpha cannot reveal per-pixel transparency. If the window list, geometry, blur or drawing fails, the frame is **dropped** (`nil`), never returned unmasked. Note the `CaptureConfig` doc comments still say "black placeholder pixels"; the code blurs.
@@ -152,8 +156,10 @@ Successfully redacted frames are **kept** (with blurred patches over the redacte
 
 ### 5. Metadata
 
-- `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` prefers the topmost visible CGWindowList window on the capture display (so app/window context matches the captured pixels), then falls back to AX focused-window title.
-- `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript, Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
+- `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` describes the **foreground app**: its front eligible CGWindowList window on the capture display (`ForegroundWindowSelection`), then its AX focused window if that is on the display. A background process on top never supplies metadata. `CGWindowListCapture` applies the same rule to the frame's own app/window context.
+- `CaptureManager.enrichFrameMetadata` fills missing fields only from a lookup of the same app; if the user switched apps in between, they stay empty.
+- **URLs are window-scoped.** `BrowserURLExtractor` reads the window `BrowserWindowMatcher` identifies, not the focused one. `getURL` returns nil if the window is uncertain; `getRedactionCandidateURLs` returns all plausible URLs and is for redaction only, never attribution.
+- `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript (active tab of the window with the same title; Vivaldi and app shims use the same script as a fallback), Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
 
 ### 6. Audio (dormant)
 

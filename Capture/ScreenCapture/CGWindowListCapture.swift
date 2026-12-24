@@ -461,11 +461,7 @@ public actor CGWindowListCapture {
         var redactionWindowOrder: [CGWindowID] = []
         var visibleWindowContext: VisibleWindowContext?
         var captureBlockReason: String?
-
-        enum BrowserURLLookupResult {
-            case found(String)
-            case unavailable
-        }
+        let foregroundPID = await windowServer.foregroundPID()
 
         // Get all on-screen windows
         let displayBounds = windowServer.displayBounds(displayID)
@@ -490,7 +486,6 @@ public actor CGWindowListCapture {
 
         var bundleIDCache: [pid_t: String] = [:]
         var pidsWithoutBundleID = Set<pid_t>()
-        var browserURLCache: [String: BrowserURLLookupResult] = [:]
         var privateWindowRedactionCache: [String: Bool] = [:]
         var privateModeByPID: [pid_t: Bool] = [:]
         var privateModeMissByPID = Set<pid_t>()
@@ -525,7 +520,13 @@ public actor CGWindowListCapture {
                 captureBlockReason = Self.captureBlockReason(ownerName: ownerName, bundleID: bundleID)
             }
 
-            if visibleWindowContext == nil {
+            if visibleWindowContext == nil,
+               ForegroundWindowSelection.isEligible(
+                   windowInfo,
+                   foregroundPID: foregroundPID,
+                   bundleID: bundleID,
+                   displayBounds: displayBounds
+               ) {
                 visibleWindowContext = VisibleWindowContext(
                     windowID: windowID,
                     appBundleID: bundleID,
@@ -714,34 +715,16 @@ public actor CGWindowListCapture {
                 continue
             }
 
-            let windowCacheKey = normalizedWindowCacheKey(windowName: windowName, ownerName: ownerName)
-            let browserURLCacheKey = "\(ownerPID)|\(windowCacheKey.lowercased())"
-
-            let browserURL: String?
-            if let cachedResult = browserURLCache[browserURLCacheKey] {
-                switch cachedResult {
-                case let .found(cachedURL):
-                    browserURL = cachedURL
-                case .unavailable:
-                    browserURL = nil
-                }
-            } else {
-                let fetchedURL = await BrowserURLExtractor.getURL(
-                    bundleID: bundleID,
-                    pid: ownerPID,
-                    windowCacheKey: windowCacheKey
-                )
-                if let fetchedURL, !fetchedURL.isEmpty {
-                    browserURLCache[browserURLCacheKey] = .found(fetchedURL)
-                    browserURL = fetchedURL
-                } else {
-                    browserURLCache[browserURLCacheKey] = .unavailable
-                    browserURL = nil
-                }
-            }
-
-            guard let browserURL,
-                  let matchedPattern = firstMatchingPattern(in: browserURL, patterns: browserURLPatterns) else {
+            // Not cached per title: same-titled windows can show different sites.
+            let candidateURLs = await BrowserURLExtractor.getRedactionCandidateURLs(
+                bundleID: bundleID,
+                pid: ownerPID,
+                windowCacheKey: normalizedWindowCacheKey(windowName: windowName, ownerName: ownerName),
+                window: BrowserWindowTarget(title: windowName, bounds: windowBounds(from: windowInfo))
+            )
+            guard let matchedPattern = candidateURLs.lazy
+                .compactMap({ self.firstMatchingPattern(in: $0, patterns: browserURLPatterns) })
+                .first else {
                 continue
             }
 
