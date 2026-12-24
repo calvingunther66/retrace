@@ -118,7 +118,8 @@ final class FocusableTextInputSupportTests: XCTestCase {
         // The bound value lags behind the composition, as it does while typing Japanese.
         host.rootView = FocusableTextInput(text: .constant(""), placeholder: "During")
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(field.placeholderString, "During", "The update must have reached the field")
+        // Proves that SwiftUI delivered this update to the AppKit field.
+        XCTAssertEqual(field.placeholderAttributedString?.string, "During")
         XCTAssertTrue(editor.hasMarkedText())
         XCTAssertEqual(editor.string, "に")
 
