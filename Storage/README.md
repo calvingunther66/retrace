@@ -6,7 +6,7 @@
 ## Responsibility
 
 - Video segment creation (HEVC in an MP4 container via `AVAssetWriter`, hardware accelerated on Apple Silicon)
-- Crash-safe frame persistence (write-ahead log of raw frames) and startup recovery
+- Crash-safe frame persistence (write-ahead log of losslessly compressed frames) and startup recovery
 - Frame reads from finalized segments and from segments still being written
 - Segment rewrite/delete with interrupted-operation recovery
 - Disk space, I/O latency and volume health monitoring
@@ -27,6 +27,7 @@ Storage/
 ├── Audio/AudioSegmentWriter.swift     # dormant
 ├── FileManager/
 │   ├── DirectoryManager.swift
+│   ├── TemporaryVideoLink.swift       # scoped .mp4 symlinks for AVAssetReader
 │   └── StorageHealthMonitor.swift
 ├── VideoEncoder/
 │   ├── HEVCEncoder.swift
@@ -38,6 +39,7 @@ Storage/
     ├── DirectoryManagerTests.swift
     ├── HEVCEncoderTests.swift
     ├── StorageManagerTests.swift
+    ├── TemporaryVideoLinkTests.swift
     └── TestLogger.swift
 ```
 

@@ -422,9 +422,13 @@ actor BrowserURLAppleScriptCoordinator {
 /// Strategy by browser:
 /// - Safari: AXToolbar → AXTextField (address bar value)
 /// - Chromium browsers (Chrome/Edge/Brave/Dia/etc.): AXDocument attribute on window, with AXManualAccessibility fallback
-/// - Arc: AppleScript (Chromium-based but AX tree often incomplete)
+/// - Arc: AppleScript active tab matched by window title (Chromium-based but AX tree often incomplete)
 /// - Firefox: Disabled (URL extraction intentionally skipped)
 /// - Generic fallback: Find AXWebArea element and read AXURL attribute
+///
+/// Every strategy reads the requested window (`BrowserWindowMatcher`), never "whichever window is
+/// focused". A window that cannot be identified yields no URL; redaction instead tests the URLs of
+/// all windows it could be (`getRedactionCandidateURLs`).
 struct BrowserURLExtractor: Sendable {
 
     // MARK: - Known Browser Bundle IDs
@@ -546,6 +550,7 @@ struct BrowserURLExtractor: Sendable {
         "com.vivaldi.Vivaldi",
         "com.sigmaos.sigmaos.macos",
     ]
+    private static let arcBundleID = "company.thebrowser.Browser"
     private static let firefoxBundleIDs: Set<String> = [
         "org.mozilla.firefox",
         "org.mozilla.firefoxbeta",
@@ -595,55 +600,173 @@ struct BrowserURLExtractor: Sendable {
 
     // MARK: - URL Extraction
 
-    /// Get the current URL from a browser
+    private struct WindowURLLookup: Sendable {
+        var url: String?
+        /// URLs of every window the requested one could be, when it could not be identified.
+        var candidateURLs: [String] = []
+    }
+
+    /// Get the current URL of one browser window
     /// - Parameters:
     ///   - bundleID: Browser bundle identifier
     ///   - pid: Process ID of the browser
-    /// - Returns: Current URL if available
+    ///   - windowCacheKey: Window title, or the app name when the window has none
+    ///   - window: The on-screen window to read; nil reads the app's focused window
+    /// - Returns: The window's URL, or nil when it is unavailable or the window cannot be identified
     ///
     /// Uses browser-specific strategies with fallbacks:
     /// 1. Browser-specific method (AX attributes or AppleScript)
     /// 2. Generic AXWebArea → AXURL traversal
     /// 3. Address bar text field search
-    static func getURL(bundleID: String, pid: pid_t, windowCacheKey: String? = nil) async -> String? {
+    static func getURL(
+        bundleID: String,
+        pid: pid_t,
+        windowCacheKey: String? = nil,
+        window: BrowserWindowTarget? = nil
+    ) async -> String? {
         if bundleID == "com.apple.finder" {
             return await getFinderTargetURL(pid: pid, windowCacheKey: windowCacheKey)
         }
 
+        return await lookUpURL(
+            bundleID: bundleID,
+            pid: pid,
+            windowCacheKey: windowCacheKey,
+            target: window,
+            collectCandidates: false
+        ).url
+    }
+
+    /// URLs to test against redaction rules for one on-screen window.
+    /// This is the window's own URL when it can be identified. Otherwise it is the URL of every
+    /// window it could be, so an unidentified window on a blocked site is hidden rather than missed.
+    /// Never use the result to attribute a URL to the window.
+    static func getRedactionCandidateURLs(
+        bundleID: String,
+        pid: pid_t,
+        windowCacheKey: String?,
+        window: BrowserWindowTarget
+    ) async -> [String] {
+        let lookup = await lookUpURL(
+            bundleID: bundleID,
+            pid: pid,
+            windowCacheKey: windowCacheKey,
+            target: window,
+            collectCandidates: true
+        )
+        return lookup.url.map { [$0] } ?? lookup.candidateURLs
+    }
+
+    private static func lookUpURL(
+        bundleID: String,
+        pid: pid_t,
+        windowCacheKey: String?,
+        target: BrowserWindowTarget?,
+        collectCandidates: Bool
+    ) async -> WindowURLLookup {
         // Firefox family URL extraction is intentionally disabled.
-        if firefoxBundleIDs.contains(bundleID) {
-            return nil
+        guard isBrowser(bundleID), !firefoxBundleIDs.contains(bundleID) else {
+            return WindowURLLookup()
         }
 
-        guard isBrowser(bundleID) else {
-            return nil
+        let appRef = AXUIElementCreateApplication(pid)
+        // Chromium/Electron apps expose their AX tree only once AXManualAccessibility is set.
+        // Arc turns it on only if its AppleScript lookup fails: a full AX tree costs the browser CPU.
+        if bundleID != "com.apple.Safari", bundleID != arcBundleID {
+            enableAccessibilityIfNeeded(appRef)
+        }
+        let focusedWindow: AXUIElement? = getAXAttribute(appRef, kAXFocusedWindowAttribute)
+
+        let axWindow: AXUIElement?
+        let plausibleWindows: [AXUIElement]
+        if let target {
+            (axWindow, plausibleWindows) = resolveAXWindow(target, appRef: appRef, focusedWindow: focusedWindow)
+        } else {
+            (axWindow, plausibleWindows) = (focusedWindow, [])
         }
 
-        // Try browser-specific method first
-        let url: String?
+        // The focused element belongs to the focused window, so it says nothing about any other.
+        func focusedElement(in window: AXUIElement) -> AXUIElement? {
+            guard let focusedWindow, CFEqual(window, focusedWindow) else { return nil }
+            return getAXAttribute(appRef, kAXFocusedUIElementAttribute)
+        }
+
+        var lookup: WindowURLLookup
         if bundleID == "com.apple.Safari" {
-            url = getSafariURL(pid: pid)
+            lookup = WindowURLLookup(url: axWindow.flatMap { getSafariURL(window: $0) })
         } else if isChromiumBrowser(bundleID) {
-            url = await getChromiumURL(
+            lookup = await getChromiumURL(
                 bundleID: bundleID,
                 pid: pid,
-                windowCacheKey: windowCacheKey
+                windowCacheKey: windowCacheKey,
+                window: axWindow,
+                focusedElement: axWindow.flatMap(focusedElement)
             )
-        } else if bundleID == "company.thebrowser.Browser" { // Arc
-            url = await getArcURL(pid: pid, windowCacheKey: windowCacheKey)
+        } else if bundleID == arcBundleID {
+            lookup = await getArcURL(
+                pid: pid,
+                windowCacheKey: windowCacheKey,
+                window: axWindow,
+                focusedElement: axWindow.flatMap(focusedElement)
+            )
         } else {
-            url = nil
+            lookup = WindowURLLookup()
         }
 
-        if let url = sanitizedBrowserURLCandidate(url, for: bundleID) {
-            return url
+        lookup.url = sanitizedBrowserURLCandidate(lookup.url, for: bundleID)
+        if lookup.url == nil, let axWindow {
+            // Fallback: Try generic AX-based URL extraction for any browser.
+            lookup.url = sanitizedBrowserURLCandidate(
+                getURLViaWebArea(window: axWindow, focusedElement: focusedElement(in: axWindow)),
+                for: bundleID
+            )
         }
 
-        // Fallback: Try generic AX-based URL extraction for any browser.
-        return sanitizedBrowserURLCandidate(
-            getURLViaWebArea(bundleID: bundleID, pid: pid),
-            for: bundleID
-        )
+        guard lookup.url == nil, collectCandidates else {
+            return lookup
+        }
+        lookup.candidateURLs += plausibleWindows.compactMap { window in
+            let browserSpecificURL = bundleID == "com.apple.Safari"
+                ? getSafariURL(window: window)
+                : getAXURLString(window, kAXDocumentAttribute)
+            return sanitizedBrowserURLCandidate(browserSpecificURL, for: bundleID)
+                ?? sanitizedBrowserURLCandidate(
+                    getURLViaWebArea(window: window, focusedElement: focusedElement(in: window)),
+                    for: bundleID
+                )
+        }
+        return lookup
+    }
+
+    /// Find the app's AX window for an on-screen window.
+    /// Returns either the window, or (when it cannot be identified) every window it could be.
+    private static func resolveAXWindow(
+        _ target: BrowserWindowTarget,
+        appRef: AXUIElement,
+        focusedWindow: AXUIElement?
+    ) -> (window: AXUIElement?, plausible: [AXUIElement]) {
+        var windows: [AXUIElement] = getAXAttribute(appRef, kAXWindowsAttribute) ?? []
+        if let focusedWindow, !windows.contains(where: { CFEqual($0, focusedWindow) }) {
+            windows.append(focusedWindow)
+        }
+        // A minimized window keeps its title and frame but cannot be the one on screen.
+        windows.removeAll { window in
+            let isMinimized: Bool? = getAXAttribute(window, kAXMinimizedAttribute)
+            return isMinimized == true
+        }
+
+        let candidates = windows.map { window in
+            BrowserWindowMatcher.Candidate(
+                title: getAXAttribute(window, kAXTitleAttribute),
+                bounds: getAXFrame(window)
+            )
+        }
+        switch BrowserWindowMatcher.match(target, in: candidates) {
+        case let .unique(index):
+            return (windows[index], [])
+        case let .ambiguous(indices):
+            return (nil, indices.map { windows[$0] })
+        }
     }
 
     /// Best-effort private/incognito signal from AppleScript `mode`.
@@ -718,14 +841,7 @@ struct BrowserURLExtractor: Sendable {
 
     /// Extract URL from Safari using Accessibility API
     /// Safari exposes the URL in the address bar text field within the toolbar
-    private static func getSafariURL(pid: pid_t) -> String? {
-        let appRef = AXUIElementCreateApplication(pid)
-
-        // Get focused window
-        guard let window: AXUIElement = getAXAttribute(appRef, kAXFocusedWindowAttribute) else {
-            return nil
-        }
-
+    private static func getSafariURL(window: AXUIElement) -> String? {
         // Method 1: Try toolbar → text field approach
         if let toolbar: AXUIElement = getAXAttribute(window, "AXToolbar" as CFString),
            let children: [AXUIElement] = getAXAttribute(toolbar, kAXChildrenAttribute) {
@@ -760,11 +876,13 @@ struct BrowserURLExtractor: Sendable {
     private static func getChromiumURL(
         bundleID: String,
         pid: pid_t,
-        windowCacheKey: String?
-    ) async -> String? {
-        let axURL = getChromiumURLViaAX(pid: pid)
+        windowCacheKey: String?,
+        window: AXUIElement?,
+        focusedElement: AXUIElement?
+    ) async -> WindowURLLookup {
+        let axURL = window.flatMap { getChromiumURLViaAX(window: $0, focusedElement: focusedElement) }
         if let url = sanitizedBrowserURLCandidate(axURL, for: bundleID) {
-            return url
+            return WindowURLLookup(url: url)
         }
 
         if bundleID == "com.vivaldi.Vivaldi" {
@@ -776,12 +894,12 @@ struct BrowserURLExtractor: Sendable {
                 )
             }
 
-            if let url = await getVivaldiURLViaAppleScript(
+            return await getURLViaActiveTabAppleScript(
+                bundleID: bundleID,
                 pid: pid,
-                windowCacheKey: windowCacheKey
-            ) {
-                return url
-            }
+                windowCacheKey: windowCacheKey,
+                scriptLabel: "vivaldi-window-title-match"
+            )
         }
 
         // Chromium app shims (PWAs) often hide URL attributes in AX.
@@ -791,11 +909,11 @@ struct BrowserURLExtractor: Sendable {
                 pid: pid,
                 windowCacheKey: windowCacheKey
             ) {
-                return url
+                return WindowURLLookup(url: url)
             }
         }
 
-        return nil
+        return WindowURLLookup()
     }
 
     private static func privateModeDecision(fromAppleScriptOutput output: String?) -> Bool? {
@@ -822,81 +940,49 @@ struct BrowserURLExtractor: Sendable {
         return nil
     }
 
-    private static func getVivaldiURLViaAppleScript(
+    /// Ask a scriptable browser for the active tab of the window with this title.
+    /// Replaces "front window" lookups, which returned another window's URL whenever the requested
+    /// window was not the front one.
+    private static func getURLViaActiveTabAppleScript(
+        bundleID: String,
         pid: pid_t,
-        windowCacheKey: String?
-    ) async -> String? {
-        let vivaldiBundleID = "com.vivaldi.Vivaldi"
-        let outputValidator: @Sendable (String) -> Bool = { output in
-            sanitizedBrowserURLCandidate(output, for: vivaldiBundleID) != nil
-        }
-
-        let method1Result = await appleScriptCoordinator.execute(
-            source:
-            """
-            tell application id "\(vivaldiBundleID)"
-                if (count of windows) > 0 then
-                    get URL of active tab of front window
-                end if
-            end tell
-            """,
-            browserBundleID: vivaldiBundleID,
+        windowCacheKey: String?,
+        scriptLabel: String
+    ) async -> WindowURLLookup {
+        let result = await appleScriptCoordinator.execute(
+            source: activeTabTitleMatchScript(
+                browserBundleID: bundleID,
+                matchWindowTitle: BrowserWindowMatcher.strippingBrowserDecorations(windowCacheKey) ?? "",
+                scope: .browserWindow
+            ),
+            browserBundleID: bundleID,
             pid: pid,
             windowCacheKey: windowCacheKey,
-            scriptLabel: "vivaldi-active-tab-front-window",
-            outputValidator: outputValidator
+            scriptLabel: scriptLabel,
+            outputValidator: { output in
+                !isHostBrowserDiagnosticToken(output) &&
+                    sanitizedBrowserURLCandidate(output, for: bundleID) != nil
+            }
         )
-        if let url = extractValidatedURL(from: method1Result) {
-            let source = method1Result.returnedFromCache ? "cache" : "AppleScript method 1"
-            Log.info("[BrowserURL] [\(vivaldiBundleID)] ✅ URL extracted via \(source)", category: .capture)
-            return url
+
+        if let url = extractValidatedURL(from: result) {
+            let source = result.returnedFromCache ? "cache" : "AppleScript window title match"
+            Log.info("[BrowserURL] [\(bundleID)] ✅ URL extracted via \(source)", category: .capture)
+            return WindowURLLookup(url: url)
         }
 
-        if method1Result.skippedByCooldown {
-            Log.debug("[BrowserURL] [\(vivaldiBundleID)] AppleScript in cooldown; skipping additional fallback", category: .capture)
-            return nil
+        if result.skippedByCooldown {
+            Log.debug("[BrowserURL] [\(bundleID)] AppleScript in cooldown; skipping launch in this capture cycle", category: .capture)
+        } else if result.didTimeOut {
+            Log.warning("[BrowserURL] [\(bundleID)] AppleScript timed out", category: .capture)
         }
-        if method1Result.didTimeOut {
-            Log.warning("[BrowserURL] [\(vivaldiBundleID)] AppleScript timed out; skipping additional fallback", category: .capture)
-            return nil
-        }
-
-        let method2Result = await appleScriptCoordinator.execute(
-            source:
-            """
-            tell application id "\(vivaldiBundleID)"
-                if (count of windows) > 0 then
-                    get URL of active tab of window 1
-                end if
-            end tell
-            """,
-            browserBundleID: vivaldiBundleID,
-            pid: pid,
-            windowCacheKey: windowCacheKey,
-            scriptLabel: "vivaldi-active-tab-window-1",
-            outputValidator: outputValidator
+        return WindowURLLookup(
+            candidateURLs: strictMismatchCandidateURLs(from: result.output)
+                .compactMap { sanitizedBrowserURLCandidate($0, for: bundleID) }
         )
-        if let url = extractValidatedURL(from: method2Result) {
-            let source = method2Result.returnedFromCache ? "cache" : "AppleScript method 2"
-            Log.info("[BrowserURL] [\(vivaldiBundleID)] ✅ URL extracted via \(source)", category: .capture)
-            return url
-        }
-
-        return nil
     }
 
-    private static func getChromiumURLViaAX(pid: pid_t) -> String? {
-        let appRef = AXUIElementCreateApplication(pid)
-
-        // Try to enable accessibility on Chromium/Electron apps
-        // This sets AXManualAccessibility = true which forces the AX tree to be exposed
-        enableAccessibilityIfNeeded(appRef)
-
-        // Get focused window
-        guard let window: AXUIElement = getAXAttribute(appRef, kAXFocusedWindowAttribute) else {
-            return nil
-        }
-
+    private static func getChromiumURLViaAX(window: AXUIElement, focusedElement: AXUIElement?) -> String? {
         // Method 1: AXDocument attribute on window (most reliable for Chrome)
         if let url = getAXURLString(window, kAXDocumentAttribute) {
             return url
@@ -908,7 +994,7 @@ struct BrowserURLExtractor: Sendable {
         }
 
         // Method 3: Try focused element's URL attribute
-        if let focused: AXUIElement = getAXAttribute(appRef, kAXFocusedUIElementAttribute) {
+        if let focused = focusedElement {
             if let url = getAXURLString(focused, kAXURLAttribute) {
                 return url
             }
@@ -1027,9 +1113,10 @@ struct BrowserURLExtractor: Sendable {
         }
 
         return await appleScriptCoordinator.execute(
-            source: chromiumAppShimHostBrowserTitleMatchScript(
-                hostBrowserBundleID: hostBrowserBundleID,
-                matchWindowTitle: matchWindowTitle
+            source: activeTabTitleMatchScript(
+                browserBundleID: hostBrowserBundleID,
+                matchWindowTitle: matchWindowTitle,
+                scope: .appShimInHostBrowser
             ),
             browserBundleID: appShimBundleID,
             pid: pid,
@@ -1042,40 +1129,92 @@ struct BrowserURLExtractor: Sendable {
         )
     }
 
-    private static func chromiumAppShimHostBrowserTitleMatchScript(
-        hostBrowserBundleID: String,
-        matchWindowTitle: String
+    private enum ActiveTabMatchScope {
+        /// The browser's own window: when the browser has a single window, that is the one.
+        case browserWindow
+        /// A PWA looked up in its host browser, whose other windows are unrelated to the PWA.
+        /// PWA titles are often "App name - Page title", so a title suffix also counts.
+        case appShimInHostBrowser
+    }
+
+    /// Picks a window by its active tab's title and only answers when exactly one window fits.
+    /// Otherwise returns the mismatch token, followed by the URLs of the windows it could be.
+    static var activeTabSelectionHandler: String {
+        """
+        on selectWindowURL(candidateTitles, candidateURLs, matchTitle, isAppShim)
+            set exactURLs to {}
+            set suffixURLs to {}
+            repeat with i from 1 to (count of candidateTitles)
+                set candidateTitle to item i of candidateTitles
+                set candidateURL to item i of candidateURLs
+                if matchTitle is not "" and candidateTitle is not "" then
+                    if candidateTitle is equal to matchTitle then
+                        set end of exactURLs to candidateURL
+                    else if isAppShim and matchTitle ends with (" - " & candidateTitle) then
+                        set end of suffixURLs to candidateURL
+                    end if
+                end if
+            end repeat
+
+            if (count of exactURLs) > 0 then
+                set plausibleURLs to exactURLs
+            else if (count of suffixURLs) > 0 then
+                set plausibleURLs to suffixURLs
+            else if isAppShim then
+                set plausibleURLs to {}
+            else
+                set plausibleURLs to candidateURLs
+            end if
+
+            if (count of plausibleURLs) is 1 and item 1 of plausibleURLs is not "" then return item 1 of plausibleURLs
+            set response to "\(hostMatchStrictMismatchToken)"
+            repeat with plausibleURL in plausibleURLs
+                if (contents of plausibleURL) is not "" then set response to response & linefeed & (contents of plausibleURL)
+            end repeat
+            return response
+        end selectWindowURL
+        """
+    }
+
+    private static func activeTabTitleMatchScript(
+        browserBundleID: String,
+        matchWindowTitle: String,
+        scope: ActiveTabMatchScope
     ) -> String {
-        let escapedMatchTitle = appleScriptEscaped(matchWindowTitle)
-        return """
-        set matchTitle to "\(escapedMatchTitle)"
-        if matchTitle is missing value then set matchTitle to ""
-        if matchTitle is "" then return "\(hostMatchNoWindowTitleToken)"
+        """
+        \(activeTabSelectionHandler)
 
-        tell application id "\(hostBrowserBundleID)"
+        set candidateTitles to {}
+        set candidateURLs to {}
+        tell application id "\(browserBundleID)"
             if (count of windows) = 0 then return "\(hostMatchNoHostWindowsToken)"
-
             repeat with w in windows
                 set tabTitle to ""
                 set tabURL to ""
                 try
-                    set tabTitle to title of active tab of w
-                    set tabURL to URL of active tab of w
+                    set tabTitle to (title of active tab of w) as text
                 end try
-
-                if tabURL is not "" and tabTitle is not "" then
-                    if matchTitle is equal to tabTitle then
-                        return tabURL
-                    end if
-                    if matchTitle ends with (" - " & tabTitle) then
-                        return tabURL
-                    end if
-                end if
+                try
+                    set tabURL to (URL of active tab of w) as text
+                end try
+                set end of candidateTitles to tabTitle
+                set end of candidateURLs to tabURL
             end repeat
         end tell
-
-        return "\(hostMatchStrictMismatchToken)"
+        return my selectWindowURL(candidateTitles, candidateURLs, "\(appleScriptEscaped(matchWindowTitle))", \(scope == .appShimInHostBrowser))
         """
+    }
+
+    static func strictMismatchCandidateURLs(from output: String?) -> [String] {
+        let lines = (output ?? "").split(whereSeparator: \.isNewline).map(String.init)
+        guard lines.first == hostMatchStrictMismatchToken else { return [] }
+        return Array(lines.dropFirst())
+    }
+
+    /// Diagnostic tokens are the first line of the output; candidate URLs may follow.
+    private static func firstLine(of output: String) -> String {
+        output.split(whereSeparator: \.isNewline).first
+            .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
     }
 
     private static func extractValidatedURL(from result: BrowserURLAppleScriptResult) -> String? {
@@ -1089,8 +1228,7 @@ struct BrowserURLExtractor: Sendable {
     }
 
     private static func hostBrowserMissReason(from output: String?) -> HostBrowserTitleMatchMissReason {
-        let token = output?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        switch token {
+        switch firstLine(of: output ?? "") {
         case hostMatchNoWindowTitleToken:
             return .noWindowTitle
         case hostMatchNoHostWindowsToken:
@@ -1142,7 +1280,7 @@ struct BrowserURLExtractor: Sendable {
     }
 
     private static func isHostBrowserDiagnosticToken(_ output: String) -> Bool {
-        switch output {
+        switch firstLine(of: output) {
         case hostMatchNoWindowTitleToken, hostMatchNoHostWindowsToken, hostMatchStrictMismatchToken:
             return true
         default:
@@ -1163,70 +1301,33 @@ struct BrowserURLExtractor: Sendable {
     /// Extract URL from Arc browser
     /// Arc is Chromium-based but often has an incomplete AX tree.
     /// AppleScript is the most reliable method.
-    private static func getArcURL(pid: pid_t, windowCacheKey: String?) async -> String? {
-        Log.debug("[BrowserURL] Attempting Arc URL extraction via AppleScript", category: .capture)
-
+    private static func getArcURL(
+        pid: pid_t,
+        windowCacheKey: String?,
+        window: AXUIElement?,
+        focusedElement: AXUIElement?
+    ) async -> WindowURLLookup {
         // Method 1: AppleScript (most reliable)
-        let arcBundleID = "company.thebrowser.Browser"
-        let method1Result = await appleScriptCoordinator.execute(
-            source:
-            """
-            tell application "Arc"
-                if (count of windows) > 0 then
-                    get URL of active tab of front window
-                end if
-            end tell
-            """,
-            browserBundleID: arcBundleID,
+        var lookup = await getURLViaActiveTabAppleScript(
+            bundleID: arcBundleID,
             pid: pid,
             windowCacheKey: windowCacheKey,
-            scriptLabel: "arc-method-1"
+            scriptLabel: "arc-window-title-match"
         )
-        if let url = method1Result.output {
-            let source = method1Result.returnedFromCache ? "cache" : "AppleScript method 1"
-            Log.info("[BrowserURL] ✅ Arc URL extracted via \(source)", category: .capture)
-            return url
+        if lookup.url != nil {
+            return lookup
         }
 
-        if method1Result.skippedByCooldown {
-            Log.debug("[BrowserURL] Arc AppleScript in cooldown; skipping launch in this capture cycle", category: .capture)
-        } else if method1Result.didTimeOut {
-            Log.warning("[BrowserURL] Arc AppleScript method 1 timed out; skipping method 2 for this capture cycle", category: .capture)
-        } else {
-            Log.debug("[BrowserURL] Arc AppleScript method 1 failed, trying method 2", category: .capture)
-
-            // Method 2: Alternative AppleScript syntax
-            let method2Result = await appleScriptCoordinator.execute(
-                source:
-                """
-                tell application "Arc"
-                    if (count of windows) > 0 then
-                        get URL of active tab of window 1
-                    end if
-                end tell
-                """,
-                browserBundleID: arcBundleID,
-                pid: pid,
-                windowCacheKey: windowCacheKey,
-                scriptLabel: "arc-method-2"
-            )
-            if let url = method2Result.output {
-                let source = method2Result.returnedFromCache ? "cache" : "AppleScript method 2"
-                Log.info("[BrowserURL] ✅ Arc URL extracted via \(source)", category: .capture)
-                return url
-            }
-        }
-
-        Log.debug("[BrowserURL] Arc AppleScript methods failed, falling back to Chromium AX approach", category: .capture)
-
-        // Method 3: Fall back to Chromium AX approach
-        let chromiumResult = getChromiumURLViaAX(pid: pid)
-        if chromiumResult != nil {
+        // Method 2: Fall back to Chromium AX approach
+        Log.debug("[BrowserURL] Arc AppleScript lookup failed, falling back to Chromium AX approach", category: .capture)
+        enableAccessibilityIfNeeded(AXUIElementCreateApplication(pid))
+        lookup.url = window.flatMap { getChromiumURLViaAX(window: $0, focusedElement: focusedElement) }
+        if lookup.url != nil {
             Log.info("[BrowserURL] ✅ Arc URL extracted via Chromium AX fallback", category: .capture)
         } else {
             Log.warning("[BrowserURL] ❌ All Arc URL extraction methods failed", category: .capture)
         }
-        return chromiumResult
+        return lookup
     }
 
     private static func getFinderTargetURL(pid: pid_t, windowCacheKey: String?) async -> String? {
@@ -1263,24 +1364,14 @@ struct BrowserURLExtractor: Sendable {
 
     /// Find URL using generic AX traversal for browsers.
     /// This fallback is intentionally browser-scoped.
-    private static func getURLViaWebArea(bundleID: String, pid: pid_t) -> String? {
-        guard isBrowser(bundleID) else {
-            return nil
-        }
-        let appRef = AXUIElementCreateApplication(pid)
-        enableAccessibilityIfNeeded(appRef)
-
-        guard let window: AXUIElement = getAXAttribute(appRef, kAXFocusedWindowAttribute) else {
-            return nil
-        }
-
+    private static func getURLViaWebArea(window: AXUIElement, focusedElement: AXUIElement?) -> String? {
         // Method 1: AXWebArea traversal
         if let url = findURLInWebArea(window) {
             return url
         }
 
         // Method 2: Focused element direct URL/document attributes
-        if let focused: AXUIElement = getAXAttribute(appRef, kAXFocusedUIElementAttribute) {
+        if let focused = focusedElement {
             if let url = getAXURLString(focused, kAXURLAttribute) {
                 return url
             }
@@ -1397,6 +1488,23 @@ struct BrowserURLExtractor: Sendable {
     /// Generic helper to get an AX attribute value (String version)
     private static func getAXAttribute<T>(_ element: AXUIElement, _ attribute: String) -> T? {
         return getAXAttribute(element, attribute as CFString)
+    }
+
+    /// Window frame in the same top-left global coordinates CGWindowList uses.
+    private static func getAXFrame(_ window: AXUIElement) -> CGRect? {
+        guard let positionValue: AXValue = getAXAttribute(window, kAXPositionAttribute),
+              let sizeValue: AXValue = getAXAttribute(window, kAXSizeAttribute),
+              CFGetTypeID(positionValue) == AXValueGetTypeID(),
+              CFGetTypeID(sizeValue) == AXValueGetTypeID() else {
+            return nil
+        }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(positionValue, .cgPoint, &position),
+              AXValueGetValue(sizeValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: position, size: size)
     }
 
     static func normalizedAXURLValue(from value: Any?) -> String? {
@@ -1582,7 +1690,7 @@ struct BrowserURLExtractor: Sendable {
 
         if isHostBrowserDiagnosticToken(output) {
             Log.debug(
-                "[AppleScript] [\(browserBundleID)] [\(scriptLabel)] Completed with diagnostic token \(output) in \(String(format: "%.1f", elapsedMs()))ms",
+                "[AppleScript] [\(browserBundleID)] [\(scriptLabel)] Completed with diagnostic token \(firstLine(of: output)) in \(String(format: "%.1f", elapsedMs()))ms",
                 category: .capture
             )
             return BrowserURLAppleScriptResult(
