@@ -23,16 +23,36 @@ Search/
 │   └── CognitiveSessionizer.swift # Clusters frames into episodic sessions
 ├── Reasoning/
 │   └── CognitiveReasoner.swift    # Multi-hop reasoning over the entity mesh + episodic sessions
+├── AIQuery/
+│   ├── AIAgentTools.swift         # Tool-use agent tools (list_apps, search_screen with single-app isolation + word search, browse_app, get_frame_text); pure query parsing/app resolution
+│   ├── AIScreenAgent.swift        # Tool-calling answer loop over OpenRouter; primary Ask-AI path, falls back to planner/retriever on failure
+│   ├── AIQueryPlanner.swift       # Deterministic question planner: facets, app scope, recency, time range
+│   ├── AIEvidenceRetriever.swift  # Executes a plan: relaxing FTS tiers, progressive recency windows, episodes, keyword-in-context evidence
+│   ├── AISearchMemory.swift       # Persistent learned search hints (bundle IDs + phrases) in <storage>/ai_search_memory.json — structured only, never prompt text
+│   ├── AISearchLearning.swift     # Learns from cited, covering evidence after an answer; feedback/eviction for hints
+│   ├── AITimeResolver.swift       # Resolves "Resets in 4 hr" / "Resets Sat 12:00 PM" into absolute times against the capture time (in code, not by the model)
+│   └── AIQueryRefiner.swift       # Model-assisted query refinement for weak facets (sees question + stats, never screen text); evidence merging
+├── OnDevice/
+│   └── OnDeviceLanguageModel.swift # Apple FoundationModels provider: on-device (default) + Private Cloud Compute tier; token-budgeted prompts; OnDeviceTransport
 ├── OpenRouter/
-│   ├── OpenRouterClient.swift               # OpenRouter API client
+│   ├── OpenRouterClient.swift               # OpenRouter API client (describeFramesDetailed returns finish_reason/usage/bytes/latency; max_tokens scales with batch size)
+│   ├── OpenRouterToolChat.swift             # chatWithTools: one function-calling chat completion (tools/tool_calls)
+│   ├── DescriptionSalvageParser.swift       # Per-entry tolerant parser for batched vision replies (keeps every complete entry; never indexes a half-written one)
 │   └── OpenRouterGranularSearchCoordinator.swift # OpenRouter-backed semantic indexing pipeline
 └── Tests/
     ├── QueryParserTests.swift
+    ├── AIAgentToolsTests.swift
+    ├── AIQueryPlannerTests.swift
+    ├── AISearchMemoryTests.swift
+    ├── AIQueryRefinerTests.swift
+    ├── AITimeResolverTests.swift
+    ├── OnDeviceLanguageModelTests.swift
+    ├── DescriptionSalvageParserTests.swift
     ├── CognitiveMemorySystemTests.swift
     └── TestLogger.swift
 ```
 
-CMS persistence lives outside this directory: `Database/Queries/CognitiveMemoryQueries.swift`, `Database/Migrations/V21_CognitiveMemorySystem.swift`, and the shared protocols in `Shared/Protocols/CognitiveMemoryProtocols.swift` (`CognitiveSessionizerProtocol`, `EntityMeshProtocol`, `AcceleratedVectorEngineProtocol`, `CognitiveReasonerProtocol`).
+Dense vectors persist as `vectors.bin` plus an append-only `vectors.journal` under the storage root (`VectorSearch/AcceleratedVectorEngine.swift`); anything that copies or deletes one must handle both. CMS persistence lives outside this directory: `Database/Queries/CognitiveMemoryQueries.swift`, `Database/Migrations/V21_CognitiveMemorySystem.swift`, and the shared protocols in `Shared/Protocols/CognitiveMemoryProtocols.swift` (`CognitiveSessionizerProtocol`, `EntityMeshProtocol`, `AcceleratedVectorEngineProtocol`, `CognitiveReasonerProtocol`).
 
 ## Protocols You Must Implement
 
@@ -325,175 +345,9 @@ extension SearchManager {
 }
 ```
 
-### 6. Semantic Search (Historical Design Note — Superseded)
+### 6. Indexing Pipeline
 
-**This section and §7 below describe an earlier CoreML/in-memory design that was never shipped.** The real, shipped implementation is `Search/VectorSearch/AcceleratedVectorEngine.swift` (Accelerate BLAS + NaturalLanguage embeddings) plus the CMS modules in §"Your Directory" above. Kept here for historical context only — do not use as a guide for new work.
-
-Use CoreML for text embeddings:
-
-```swift
-import CoreML
-
-actor EmbeddingManager: EmbeddingProtocol {
-    private var model: MLModel?
-    public private(set) var isModelLoaded = false
-
-    public let modelInfo = EmbeddingModelInfo.miniLM
-
-    public func loadModel() async throws {
-        // Load CoreML model from bundle
-        guard let modelURL = Bundle.main.url(forResource: "MiniLM", withExtension: "mlmodelc") else {
-            throw SearchError.modelLoadFailed(modelName: modelInfo.name)
-        }
-
-        self.model = try MLModel(contentsOf: modelURL)
-        self.isModelLoaded = true
-    }
-
-    public func unloadModel() async {
-        self.model = nil
-        self.isModelLoaded = false
-    }
-
-    public func embed(text: String) async throws -> [Float] {
-        guard let model = model else {
-            throw SearchError.modelLoadFailed(modelName: modelInfo.name)
-        }
-
-        // Tokenize and create input
-        // This depends on the specific model's input format
-        // MiniLM typically expects token IDs
-
-        // For simplicity, showing the concept:
-        let input = try createModelInput(text: text)
-        let output = try model.prediction(from: input)
-
-        // Extract embedding vector from output
-        guard let embedding = output.featureValue(for: "embeddings")?.multiArrayValue else {
-            throw SearchError.embeddingFailed(underlying: "No embedding in output")
-        }
-
-        return convertToFloatArray(embedding)
-    }
-
-    public func embedBatch(texts: [String]) async throws -> [[Float]] {
-        return try await withThrowingTaskGroup(of: (Int, [Float]).self) { group in
-            for (index, text) in texts.enumerated() {
-                group.addTask {
-                    let embedding = try await self.embed(text: text)
-                    return (index, embedding)
-                }
-            }
-
-            var results = [[Float]](repeating: [], count: texts.count)
-            for try await (index, embedding) in group {
-                results[index] = embedding
-            }
-            return results
-        }
-    }
-}
-```
-
-### 7. Vector Store (Simple In-Memory)
-
-For small-scale semantic search:
-
-```swift
-actor VectorStore: VectorStoreProtocol {
-    private var vectors: [FrameID: [Float]] = [:]
-
-    public var vectorCount: Int { vectors.count }
-
-    public func addVector(frameID: FrameID, vector: [Float]) async throws {
-        vectors[frameID] = vector
-    }
-
-    public func removeVector(frameID: FrameID) async throws {
-        vectors.removeValue(forKey: frameID)
-    }
-
-    public func findNearest(to queryVector: [Float], limit: Int) async throws -> [(frameID: FrameID, similarity: Float)] {
-        var results: [(FrameID, Float)] = []
-
-        for (frameID, vector) in vectors {
-            let similarity = cosineSimilarity(queryVector, vector)
-            results.append((frameID, similarity))
-        }
-
-        // Sort by similarity descending and take top N
-        return results
-            .sorted { $0.1 > $1.1 }
-            .prefix(limit)
-            .map { ($0.0, $0.1) }
-    }
-
-    private func cosineSimilarity(_ a: [Float], _ b: [Float]) -> Float {
-        guard a.count == b.count else { return 0 }
-
-        var dotProduct: Float = 0
-        var normA: Float = 0
-        var normB: Float = 0
-
-        for i in 0..<a.count {
-            dotProduct += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
-        }
-
-        let denominator = sqrt(normA) * sqrt(normB)
-        return denominator > 0 ? dotProduct / denominator : 0
-    }
-
-    public func clear() async throws {
-        vectors.removeAll()
-    }
-
-    public func initialize() async throws {
-        // Load from disk if persisted
-    }
-}
-```
-
-### 8. Indexing Pipeline
-
-```swift
-extension SearchManager {
-    public func index(text: ExtractedText) async throws {
-        // Create indexed document
-        let document = IndexedDocument(
-            id: 0,  // Will be assigned by DB
-            frameID: text.frameID,
-            timestamp: text.timestamp,
-            content: text.fullText,
-            appName: text.metadata.appName,
-            windowTitle: text.metadata.windowTitle,
-            browserURL: text.metadata.browserURL
-        )
-
-        // Insert into database (which updates FTS)
-        let docID = try await database.insertDocument(document)
-
-        // If semantic search enabled, generate embedding
-        if config.semanticSearchEnabled, let embedder = embeddingManager, let store = vectorStore {
-            let embedding = try await embedder.embed(text: text.fullText)
-            try await store.addVector(frameID: text.frameID, vector: embedding)
-        }
-    }
-
-    public func removeFromIndex(frameID: FrameID) async throws {
-        // Remove from database
-        if let doc = try await database.getDocument(frameID: frameID) {
-            try await database.deleteDocument(id: doc.id)
-        }
-
-        // Remove from vector store
-        if let store = vectorStore {
-            try await store.removeVector(frameID: frameID)
-        }
-    }
-}
-```
+`SearchManager.index(text:segmentId:frameId:)` skips empty text, writes the rest through `database.indexFrameText(...)` (`searchRanking` plus `doc_segment`) and returns the docid. `removeFromIndex(frameID:)` deletes that frame's FTS content. Dense vectors are handled separately by `Search/VectorSearch/AcceleratedVectorEngine.swift`.
 
 ## Error Handling
 
@@ -534,13 +388,3 @@ throw SearchError.modelLoadFailed(modelName: "MiniLM")
 - Autocomplete: <50ms
 - Indexing: <10ms per document
 - Semantic search: <500ms (acceptable since it's optional)
-
-## Getting Started
-
-1. Create `Search/QueryParser/QueryParser.swift`
-2. Create `Search/Ranking/ResultRanker.swift`
-3. Create `Search/SearchManager.swift` conforming to `SearchProtocol`
-4. Write tests for query parsing
-5. (Optional) Create `Search/Semantic/` for embedding support
-
-Start with the query parser and FTS integration, then add ranking. Semantic search can be added last as it's optional.

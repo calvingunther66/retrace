@@ -31,6 +31,7 @@ public struct ContentView: View {
     // MARK: - Body
 
     public var body: some View {
+        let _ = UIDiagnostics.render("ContentView.body")
         ZStack {
             if let showOnboarding = showOnboarding {
                 if showOnboarding {
@@ -214,6 +215,9 @@ public struct ContentView: View {
                 appBundleID: appBundleID,
                 source: "ContentView.onOpenURL"
             )
+
+        case .ask(let question):
+            TimelineWindowController.shared.showAsk(question: question, source: "ContentView.onOpenURL")
 
         case .timeline(let timestamp):
             // Open fullscreen timeline at specific timestamp

@@ -13,12 +13,15 @@ import Search
 /// Runs a single serial polling loop (like `RetentionManager`, not `FrameProcessingQueue`'s
 /// worker pool — a daily request budget serializes throughput regardless of concurrency).
 ///
-/// Two independent lanes, each with its own budget:
-///  - **Fresh lane**: frames captured within the last 72 hours. Uncapped by the daily counter,
-///    naturally bounded by actual capture volume.
-///  - **Backfill lane**: everything older. Capped at `dailyBackfillBudget` (default 600)
-///    requests/day, tracked via the `semantic_index_requests` table (a DB row, not
-///    UserDefaults, so a crash mid-request still counts against the day's budget).
+/// Two lanes, ordered by priority but sharing ONE daily attempt budget:
+///  - **Fresh lane**: frames captured within the last 72 hours, selected before any backlog.
+///  - **Backfill lane**: everything older.
+///  Both are capped by `dailyBackfillBudget` (default 600) request *attempts*/day — failed attempts count — tracked
+///  via the `semantic_index_requests` table (a DB row, not UserDefaults, so a crash mid-request still counts
+///  against the day's budget).
+///
+/// How many frames each request carries is decided by `SemanticBatchController` (5 → 8 → 12 behind a permanent
+/// N=5 control arm); see that type for why larger batches are the lever and how they are kept safe.
 public actor SemanticIndexer {
     private let database: DatabaseManager
     private let storage: StorageManager
@@ -49,12 +52,20 @@ public actor SemanticIndexer {
     /// Live-toggle read from UserDefaults every loop iteration, so flipping this in Settings
     /// takes effect without an app restart (there's no push notification wiring the way
     /// `FrameProcessingQueue.ocrEnabled` gets pushed via `updatePowerConfig`, so this polls).
-    private var isEnabled: Bool {
-        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
-        return defaults.bool(forKey: OpenRouterCredentialsManager.semanticIndexingEnabledDefaultsKey)
-    }
+    ///
+    /// Retired: AI visual indexing is permanently off (the settings toggle was removed and `ServiceContainer` no
+    /// longer starts this actor). Kept hard-off here so a stale persisted flag can never re-enable uploads.
+    private var isEnabled: Bool { false }
 
-    private let batchSize = 5
+    /// Defaults key for the largest batch the controller may ramp to (clamped to the controller's steps; default 12).
+    public static let batchCeilingDefaultsKey = "semanticIndexBatchCeiling"
+    private static let batchControllerSnapshotKey = "semanticIndexBatchControllerSnapshot"
+    /// Defaults key: set to false to send every pending frame to the model instead of one per near-identical run.
+    public static let neighborDedupDefaultsKey = "semanticIndexNeighborDedup"
+    private var batchController: SemanticBatchController
+    private var failureBackoff = SemanticFailureBackoff()
+    private let frameGrouper = SemanticFrameGrouper()
+    private var batchControllerCeiling: Int
     /// Single source of truth for the backfill request budget — also read by
     /// `AppCoordinator.getSemanticIndexStatistics()` for the System Monitor readout, so that
     /// display can never drift from what actually governs throttling here.
@@ -80,6 +91,15 @@ public actor SemanticIndexer {
         self.entityMesh = entityMesh
         self.cognitiveSessionizer = cognitiveSessionizer
         self.vectorEngine = vectorEngine
+        let ceiling = Self.readBatchCeiling()
+        var config = SemanticBatchController.Config()
+        config.ceiling = ceiling
+        self.batchControllerCeiling = ceiling
+        self.batchController = SemanticBatchController(
+            config: config,
+            restoring: Self.loadBatchControllerSnapshot(),
+            nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
     }
 
     // MARK: - Lifecycle
@@ -104,9 +124,13 @@ public actor SemanticIndexer {
                 case .rateLimited(let retryAfterSeconds):
                     delay = .seconds(max(retryAfterSeconds, 5))
                 case .error:
-                    delay = self.idlePollInterval
+                    // During a provider outage, space retries out instead of burning the daily cap on them.
+                    delay = self.failureBackoff.delaySeconds.map { .seconds($0) } ?? self.idlePollInterval
                 case .pausedForPressure:
                     delay = self.idlePollInterval
+                case .quotaExhausted(let until):
+                    // Sleep toward the reset in bounded slices so stop() and the Settings toggle still take effect.
+                    delay = .seconds(min(900, max(30, Int(until.timeIntervalSinceNow))))
                 }
                 try? await Task.sleep(for: delay, clock: .continuous)
             }
@@ -180,6 +204,8 @@ public actor SemanticIndexer {
         case rateLimited(retryAfterSeconds: Int)
         case error(String)
         case pausedForPressure
+        /// Provider's daily free-model quota is exhausted; nothing can succeed until `until`.
+        case quotaExhausted(until: Date)
     }
 
     private let appleFoundationModelService = AppleFoundationModelService.shared
@@ -216,20 +242,25 @@ public actor SemanticIndexer {
             return .awaitingPolicySync
         }
 
-        let apiKey = OpenRouterCredentialsManager.getAPIKey() ?? ""
-        guard !apiKey.isEmpty else {
-            currentStatus = .awaitingKey
-            currentStatusMessage = "OpenRouter API Key not configured"
-            Log.warning("[SemanticIndexer] Skipping cycle: no OpenRouter API key found in Keychain", category: .processing)
-            return .noAPIKey
-        }
-
         let model = Self.readIndexingModel()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let freshCutoffMs = nowMs - Int64(freshLaneWindow * 1000)
 
+        // Stage 0: line the dense vector file up with its registry and re-embed lost vectors.
+        await reconcileVectorIndex()
+
         // Stage 1: Fast on-device baseline sweep using Apple Foundation Models / NaturalLanguage
+        // Runs independently of OpenRouter API key so local entity mesh, cognitive episodes,
+        // and on-device vector embeddings are always generated.
         await processBaselineStage(nowMs: nowMs)
+
+        let apiKey = OpenRouterCredentialsManager.getAPIKey() ?? ""
+        guard !apiKey.isEmpty else {
+            currentStatus = .awaitingKey
+            currentStatusMessage = "OpenRouter API Key not configured (Stage 1 on-device active)"
+            Log.info("[SemanticIndexer] OpenRouter API key not configured; Stage 1 baseline on-device indexing active", category: .processing)
+            return .noAPIKey
+        }
 
         // Stage 2: Deep visual indexing via vision LLM, strictly governed by daily request budget
         do {
@@ -241,8 +272,14 @@ public actor SemanticIndexer {
                 return .budgetExhausted
             }
 
+            refreshBatchControllerCeiling(nowMs: nowMs)
+            let plan = batchController.plan(nowMs: nowMs)
+            let dedupEnabled = Self.neighborDedupEnabled()
+            // With grouping on, a batch is filled with one frame per distinct screen, so the pool must be wide
+            // enough to hold a full batch of distinct groups even when most pending frames are repeats.
+            let poolLimit = dedupEnabled ? max(96, batchController.maxN * 8) : batchController.maxN * 3 / 2
             let candidates = try await database.selectPendingSemanticFrames(
-                limit: batchSize * 2, // headroom in case some get filtered out below
+                limit: poolLimit, // headroom in case some get filtered out below
                 freshCutoffMs: freshCutoffMs
             )
 
@@ -254,11 +291,21 @@ public actor SemanticIndexer {
             }
 
             var lane: String?
-            var batch: [SemanticIndexQueries.PendingFrame] = []
+            var pool: [SemanticIndexQueries.PendingFrame] = []
 
+            var denylistedFrameIDs: [Int64] = []
+            var denylistKinds = Set<String>()
             for candidate in candidates {
                 guard appFilterPolicy.allows(bundleID: candidate.bundleID) else {
                     try await database.markSemanticFramesSkipped([candidate.frameID])
+                    continue
+                }
+
+                // Built-in cloud-upload denylist (password managers and their web vaults): these
+                // frames never leave the device, regardless of the user's per-app exclusions.
+                if let denial = CloudIndexingPolicy.denial(bundleID: candidate.bundleID, browserURL: candidate.browserUrl) {
+                    denylistedFrameIDs.append(candidate.frameID)
+                    denylistKinds.insert(denial.kind)
                     continue
                 }
 
@@ -268,14 +315,36 @@ public actor SemanticIndexer {
                 }
 
                 lane = candidateLane
-                batch.append(candidate)
-                if batch.count >= batchSize { break }
+                pool.append(candidate)
             }
 
-            guard let resolvedLane = lane, !batch.isEmpty else {
+            if !denylistedFrameIDs.isEmpty {
+                try await database.markSemanticFramesSkipped(denylistedFrameIDs)
+                try? await database.recordMetricEvent(
+                    metricType: .semanticIndexDenylistSkip,
+                    metadata: "{\"count\":\(denylistedFrameIDs.count),\"stage\":\"deep\",\"matched\":\"\(denylistKinds.sorted().joined(separator: "+"))\"}"
+                )
+                Log.info("[SemanticIndexer] Skipped \(denylistedFrameIDs.count) frames from the cloud-upload denylist", category: .processing)
+            }
+
+            guard let resolvedLane = lane, !pool.isEmpty else {
                 currentStatus = .idle
                 currentStatusMessage = "No pending frames match selection"
                 return .emptyQueue
+            }
+
+            var batch: [SemanticIndexQueries.PendingFrame] = []
+            var siblingsByRepresentative: [Int64: [SemanticIndexQueries.PendingFrame]] = [:]
+            if dedupEnabled {
+                let groups = await groupNearIdenticalFrames(pool)
+                let byID = Dictionary(pool.map { ($0.frameID, $0) }, uniquingKeysWith: { first, _ in first })
+                for group in groups.prefix(plan.targetN) {
+                    guard let representative = byID[group.representative.frameID] else { continue }
+                    batch.append(representative)
+                    siblingsByRepresentative[representative.frameID] = group.siblings.compactMap { byID[$0.frameID] }
+                }
+            } else {
+                batch = Array(pool.prefix(plan.targetN))
             }
 
             // Sort batch chronologically (oldest to newest) so the vision model sees the
@@ -285,7 +354,10 @@ public actor SemanticIndexer {
             currentStatus = .running
             currentStatusMessage = "Deep indexing \(sortedBatch.count) frames..."
 
-            return await dispatch(batch: sortedBatch, lane: resolvedLane, model: model, apiKey: apiKey)
+            return await dispatch(
+                batch: sortedBatch, siblings: siblingsByRepresentative,
+                lane: resolvedLane, model: model, apiKey: apiKey, plan: plan
+            )
         } catch {
             currentStatus = .error
             currentStatusMessage = error.localizedDescription
@@ -347,9 +419,105 @@ public actor SemanticIndexer {
             _ = try? await cognitiveSessionizer.clusterFrames([pending])
 
             // 3. Generate on-device dense vector embedding
-            let embedding = await vectorEngine.embedTextOnDevice(finalDesc)
-            try? await vectorEngine.addVector(frameID: FrameID(value: frame.frameID), vector: embedding)
+            await embedAndIndex(text: finalDesc, frameID: frame.frameID, stage: "baseline")
         }
+        await vectorEngine.flushPendingPersist()
+    }
+
+    /// Embeds `text` on-device and adds it to the dense index.
+    private func embedAndIndex(text: String, frameID: Int64, stage: String) async {
+        await indexVector(await vectorEngine.embedTextOnDevice(text), frameID: frameID, stage: stage)
+    }
+
+    /// Adds an embedding to the dense index. A wrong-sized or all-zero embedding (no embeddable
+    /// words, model unavailable) is logged and skipped rather than stored: the engine rejects both,
+    /// and the old code swallowed that silently.
+    private func indexVector(_ embedding: [Float], frameID: Int64, stage: String) async {
+        do {
+            try await vectorEngine.addVector(frameID: FrameID(value: frameID), vector: embedding)
+        } catch {
+            Log.debug("[SemanticIndexer] Not indexing vector for frame \(frameID) (\(stage)): \(error.localizedDescription)", category: .processing)
+        }
+    }
+
+    private var vectorReconcileReported = false
+    private static let reembedSliceSize = 25
+
+    /// Emits the engine's load-time reconcile report once per launch, then re-embeds a bounded slice
+    /// of frames whose vectors were lost (registry row but no vector in `vectors.bin`, e.g. after a
+    /// crash inside the persist debounce window).
+    ///
+    /// Re-embedding is on-device and uses window title + OCR text, not the original description:
+    /// the original vision/baseline description is not retrievable by frame ID. It is the same NL
+    /// embedder, so the vectors are comparable, just built from different text. Frames that no
+    /// longer exist, belong to excluded apps, or carry a redaction reason are dropped from the
+    /// to-do list instead of embedded.
+    private func reconcileVectorIndex() async {
+        guard let engine = vectorEngine as? AcceleratedVectorEngine else { return }
+        do { try await engine.initialize() } catch {
+            Log.warning("[SemanticIndexer] Vector index init failed: \(error.localizedDescription)", category: .processing)
+            return
+        }
+
+        if !vectorReconcileReported {
+            vectorReconcileReported = true
+            if let report = await engine.takeReconcileReport() {
+                try? await database.recordMetricEvent(
+                    metricType: .vectorIndexReconcile,
+                    metadata: "{\"event\":\"load\",\"source\":\"\(report.source.rawValue)\",\"loaded\":\(report.loadedVectors),\"droppedGone\":\(report.droppedGoneFrames),\"healedMetadata\":\(report.healedMetadataRows),\"missing\":\(report.missingVectors),\"unverified\":\(report.unverifiedVectors)}"
+                )
+            }
+        }
+
+        let missing = await engine.missingVectorFrameIDs
+        guard !missing.isEmpty else { return }
+
+        var handled: [Int64] = []
+        var reembedded = 0
+        var skipped = 0
+        for frameID in missing.prefix(Self.reembedSliceSize) {
+            let frame: FrameReference?
+            do {
+                frame = try await database.getFrame(id: FrameID(value: frameID))
+            } catch {
+                continue // transient DB error: leave it on the list for the next cycle
+            }
+            handled.append(frameID)
+
+            guard let frame,
+                  frame.metadata.redactionReason == nil,
+                  appFilterPolicy.allows(bundleID: frame.metadata.appBundleID) else {
+                skipped += 1
+                continue
+            }
+
+            let ocr = try? await database.getOCRTextForFrame(frameID: frameID)
+            let text = [frame.metadata.windowName ?? ocr?.title, ocr.map { String($0.mainText.prefix(600)) }]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: ". ")
+            guard !text.isEmpty else {
+                skipped += 1
+                continue
+            }
+
+            let embedding = await engine.embedTextOnDevice(text)
+            do {
+                try await engine.addVector(frameID: FrameID(value: frameID), vector: embedding)
+                reembedded += 1
+            } catch {
+                skipped += 1
+            }
+        }
+
+        await engine.acknowledgeMissingVectors(handled)
+        await engine.flushPendingPersist()
+        let remaining = await engine.missingVectorFrameIDs.count
+        try? await database.recordMetricEvent(
+            metricType: .vectorIndexReconcile,
+            metadata: "{\"event\":\"reembed\",\"reembedded\":\(reembedded),\"skipped\":\(skipped),\"remaining\":\(remaining)}"
+        )
+        Log.info("[SemanticIndexer] Vector re-embed: \(reembedded) restored, \(skipped) skipped, \(remaining) remaining", category: .processing)
     }
 
     private func remainingDailyBudgetToday(nowMs: Int64) async throws -> Int {
@@ -369,9 +537,11 @@ public actor SemanticIndexer {
 
     private func dispatch(
         batch: [SemanticIndexQueries.PendingFrame],
+        siblings: [Int64: [SemanticIndexQueries.PendingFrame]] = [:],
         lane: String,
         model: String,
-        apiKey: String
+        apiKey: String,
+        plan: SemanticBatchController.Plan
     ) async -> BatchOutcome {
         var frameInputs: [OpenRouterClient.SemanticFrameInput] = []
         let baseTimeMs = batch.first?.createdAtMs ?? 0
@@ -380,13 +550,19 @@ public actor SemanticIndexer {
             do {
                 let jpeg = try await extractDownscaledJPEG(for: frame)
                 let deltaSeconds = max(0, (frame.createdAtMs - baseTimeMs) / 1000)
-                let timeDesc = "+\(deltaSeconds)s"
+                var timeDesc = "+\(deltaSeconds)s"
+                if let run = siblings[frame.frameID], !run.isEmpty {
+                    // Tell the model this one image stands for a longer unchanged stretch.
+                    let times = run.map(\.createdAtMs) + [frame.createdAtMs]
+                    let spanSeconds = ((times.max() ?? 0) - (times.min() ?? 0)) / 1000
+                    timeDesc += ", screen unchanged for ~\(Self.humanDuration(seconds: spanSeconds)) across \(run.count + 1) captures"
+                }
                 frameInputs.append(OpenRouterClient.SemanticFrameInput(
                     frameID: frame.frameID,
                     jpegData: jpeg,
                     appName: frame.bundleID,
-                    windowTitle: frame.windowName,
-                    browserURL: frame.browserUrl,
+                    windowTitle: frame.windowName.map(CloudIndexingPolicy.scrubURLs(in:)),
+                    browserURL: frame.browserUrl.map(CloudIndexingPolicy.scrubURLField),
                     relativeTimeDescription: timeDesc
                 ))
             } catch {
@@ -406,7 +582,9 @@ public actor SemanticIndexer {
             requestRowID = try await database.recordSemanticIndexDispatch(
                 frameIDs: frameInputs.map(\.frameID),
                 lane: lane,
-                requestedAtMs: requestedAtMs
+                requestedAtMs: requestedAtMs,
+                batchTarget: plan.targetN,
+                arm: plan.arm
             )
         } catch {
             currentStatus = .error
@@ -419,12 +597,14 @@ public actor SemanticIndexer {
         // call commits its own transaction) so a throw partway through the loop below only
         // reconsiders the frames that never got written — see the catch block.
         var writtenFrameIDs: [Int64] = []
+        var propagatedCount = 0
         do {
-            let (parsed, unparsedFrameIDs) = try await openRouterClient.describeFrames(
+            let outcome = try await openRouterClient.describeFramesDetailed(
                 frames: frameInputs,
                 apiKey: apiKey,
                 model: model
             )
+            let parsed = outcome.parsed
 
             let indexedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             for result in parsed {
@@ -437,11 +617,47 @@ public actor SemanticIndexer {
 
                 // Update vector embedding with deep visual affordances
                 let deepVec = await vectorEngine.embedTextOnDevice(result.description)
-                try? await vectorEngine.addVector(frameID: FrameID(value: result.frameID), vector: deepVec)
+                await indexVector(deepVec, frameID: result.frameID, stage: "deep")
+
+                // The rest of this frame's near-identical run shares its description. Each sibling gets its own
+                // FTS row (retention deletes per frame, so rows must not be shared). Best-effort: a sibling that
+                // fails to write simply stays pending and is described on a later cycle.
+                for sibling in siblings[result.frameID] ?? [] {
+                    do {
+                        try await database.writeSemanticDescription(
+                            frameID: sibling.frameID, description: result.description, indexedAtMs: indexedAtMs
+                        )
+                        await indexVector(deepVec, frameID: sibling.frameID, stage: "deep-sibling")
+                        propagatedCount += 1
+                    } catch {
+                        Log.warning("[SemanticIndexer] Could not propagate description to frame \(sibling.frameID): \(error.localizedDescription)", category: .processing)
+                    }
+                }
             }
-            if !unparsedFrameIDs.isEmpty {
-                try await database.markSemanticFramesRetryPending(unparsedFrameIDs)
+            failureBackoff.recordSuccess()
+            if propagatedCount > 0 {
+                let runs = siblings.values.filter { !$0.isEmpty }
+                try? await database.recordMetricEvent(
+                    metricType: .semanticIndexFramesPropagated,
+                    metadata: "{\"reps\":\(parsed.count),\"propagated\":\(propagatedCount),\"groups\":\(runs.count),\"maxRun\":\((runs.map(\.count).max() ?? 0) + 1)}"
+                )
             }
+            await vectorEngine.flushPendingPersist()
+
+            // Frames the reply did not describe: a reply cut off by the output limit that still produced entries
+            // says the REQUEST was too big, so those frames go back without spending a retry strike.
+            let decision = SemanticOutcomePolicy.classify(
+                parsedCount: parsed.count,
+                unparsedFrameIDs: outcome.unparsedFrameIDs,
+                truncated: outcome.truncated
+            )
+            if !decision.transientFrameIDs.isEmpty {
+                try await database.markSemanticFramesTransientRetry(decision.transientFrameIDs)
+            }
+            if !decision.strikeFrameIDs.isEmpty {
+                try await database.markSemanticFramesRetryPending(decision.strikeFrameIDs)
+            }
+            let unparsedFrameIDs = outcome.unparsedFrameIDs
 
             let outcomeStatus = unparsedFrameIDs.isEmpty ? "success" : "partial"
             try await database.updateSemanticIndexRequestOutcome(
@@ -449,6 +665,23 @@ public actor SemanticIndexer {
                 status: outcomeStatus,
                 httpStatus: 200,
                 errorMessage: nil
+            )
+            try? await database.updateSemanticIndexRequestTelemetry(
+                requestRowID: requestRowID,
+                telemetry: SemanticIndexQueries.RequestTelemetry(
+                    bodyBytes: outcome.bodyBytes,
+                    promptTokens: outcome.promptTokens,
+                    completionTokens: outcome.completionTokens,
+                    finishReason: outcome.finishReason,
+                    latencyMs: outcome.latencyMs,
+                    parsedCount: parsed.count,
+                    contentEmpty: outcome.contentWasEmpty
+                )
+            )
+            let meanChars: Double? = parsed.isEmpty ? nil : Double(parsed.reduce(0) { $0 + $1.description.count }) / Double(parsed.count)
+            await recordBatchOutcome(
+                .completed(sent: frameInputs.count, parsed: parsed.count, truncated: outcome.truncated, meanChars: meanChars),
+                plan: plan
             )
 
             currentStatus = .running
@@ -460,7 +693,7 @@ public actor SemanticIndexer {
             )
             try? await database.recordMetricEvent(
                 metricType: .semanticIndexBatchOutcome,
-                metadata: "{\"outcome\":\"\(outcomeStatus)\",\"lane\":\"\(lane)\",\"count\":\(parsed.count)}"
+                metadata: "{\"outcome\":\"\(outcomeStatus)\",\"lane\":\"\(lane)\",\"count\":\(parsed.count),\"n\":\(frameInputs.count),\"arm\":\"\(plan.arm)\",\"finish\":\"\(outcome.finishReason ?? "none")\",\"truncated\":\(outcome.truncated)}"
             )
             return .processed(count: parsed.count)
         } catch {
@@ -508,28 +741,176 @@ public actor SemanticIndexer {
                 httpStatus: nsError.code,
                 errorMessage: nsError.localizedDescription
             )
+            let errorKind = Self.errorKind(of: nsError)
+            try? await database.updateSemanticIndexRequestTelemetry(
+                requestRowID: requestRowID,
+                telemetry: SemanticIndexQueries.RequestTelemetry(
+                    bodyBytes: nsError.userInfo[OpenRouterClient.requestBytesKey] as? Int,
+                    errorKind: errorKind
+                )
+            )
             try? await database.recordMetricEvent(
                 metricType: .semanticIndexBatchOutcome,
-                metadata: "{\"outcome\":\"failed\",\"lane\":\"\(lane)\",\"transient\":\(isTransient)}"
+                metadata: "{\"outcome\":\"failed\",\"lane\":\"\(lane)\",\"transient\":\(isTransient),\"n\":\(frameInputs.count),\"arm\":\"\(plan.arm)\",\"errorKind\":\"\(errorKind)\"}"
             )
+            // Only API/transport errors are evidence about batch size; a local DB failure is not.
+            if let controllerOutcome = Self.controllerOutcome(for: nsError, sent: frameInputs.count) {
+                await recordBatchOutcome(controllerOutcome, plan: plan)
+                switch controllerOutcome {
+                case .availabilityFailure, .timedOut:
+                    failureBackoff.recordAvailabilityFailure()
+                    if let delay = failureBackoff.delaySeconds {
+                        Log.warning("[SemanticIndexer] \(failureBackoff.consecutiveFailures) availability failures in a row — backing off \(delay)s", category: .processing)
+                        try? await database.recordMetricEvent(
+                            metricType: .semanticIndexBackoff,
+                            metadata: "{\"streak\":\(failureBackoff.consecutiveFailures),\"delaySec\":\(delay)}"
+                        )
+                    }
+                default:
+                    break
+                }
+            }
 
             if nsError.code == 429 {
                 let desc = nsError.localizedDescription
                 let isDailyQuota = desc.contains("free-models-per-day") || desc.contains("per-day") || desc.contains("quota")
-                let retrySeconds = isDailyQuota ? 300 : 30
+                if isDailyQuota {
+                    // Every retry before the reset is a doomed request that still counts against the budget:
+                    // wait for 00:00 UTC instead of probing every few minutes.
+                    let resumeAt = SemanticQuotaTime.nextUTCMidnight(after: Date())
+                    currentStatus = .rateLimited
+                    currentStatusMessage = "OpenRouter free model daily limit reached · Resumes at UTC midnight. Switch model in Settings to continue sooner."
+                    Log.warning("[SemanticIndexer] Daily quota exhausted — pausing until \(resumeAt): \(desc)", category: .processing)
+                    try? await database.recordMetricEvent(
+                        metricType: .semanticIndexQuotaStop,
+                        metadata: "{\"kind\":\"daily_429\",\"resumeAtUtc\":\"\(ISO8601DateFormatter().string(from: resumeAt))\"}"
+                    )
+                    return .quotaExhausted(until: resumeAt)
+                }
+                let retryAfter = (nsError.userInfo[OpenRouterClient.retryAfterKey] as? Double).map { Int($0.rounded(.up)) } ?? 30
                 currentStatus = .rateLimited
-                currentStatusMessage = isDailyQuota
-                    ? "OpenRouter free model daily limit reached. Switch model in Settings or wait."
-                    : "Rate limited by OpenRouter (429). Retrying shortly..."
-
-                Log.warning("[SemanticIndexer] Rate limited (\(isDailyQuota ? "daily quota" : "burst")): \(desc)", category: .processing)
-                return .rateLimited(retryAfterSeconds: retrySeconds)
+                currentStatusMessage = "Rate limited by OpenRouter (429). Retrying shortly..."
+                Log.warning("[SemanticIndexer] Rate limited (burst): \(desc)", category: .processing)
+                return .rateLimited(retryAfterSeconds: min(max(retryAfter, 30), 300))
             }
 
             currentStatus = .error
             currentStatusMessage = nsError.localizedDescription
             Log.error("[SemanticIndexer] Dispatch failed: \(nsError.localizedDescription)", category: .processing)
             return .error(nsError.localizedDescription)
+        }
+    }
+
+    // MARK: - Near-duplicate grouping
+
+    /// Fetches each pool frame's OCR tokens and groups runs of near-identical screens (see `SemanticFrameGrouper`).
+    private func groupNearIdenticalFrames(_ pool: [SemanticIndexQueries.PendingFrame]) async -> [SemanticFrameGrouper.Group] {
+        var frames: [SemanticFrameGrouper.Frame] = []
+        frames.reserveCapacity(pool.count)
+        for frame in pool {
+            var tokens: Set<String>?
+            if let ocr = try? await database.getOCRTextForFrame(frameID: frame.frameID) {
+                tokens = SemanticFrameGrouper.tokens(from: [ocr.mainText, ocr.chromeText, ocr.title].compactMap { $0 }.joined(separator: " "))
+            }
+            frames.append(SemanticFrameGrouper.Frame(
+                frameID: frame.frameID,
+                segmentID: frame.segmentID,
+                bundleID: frame.bundleID,
+                contextKey: [frame.bundleID, frame.windowName, frame.browserUrl].map { $0 ?? "" }.joined(separator: "|"),
+                createdAtMs: frame.createdAtMs,
+                tokens: tokens
+            ))
+        }
+        return frameGrouper.group(frames)
+    }
+
+    private static func neighborDedupEnabled() -> Bool {
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        return defaults.object(forKey: neighborDedupDefaultsKey) as? Bool ?? true
+    }
+
+    static func humanDuration(seconds: Int64) -> String {
+        if seconds < 90 { return "\(max(seconds, 1))s" }
+        return "\((seconds + 30) / 60)m"
+    }
+
+    // MARK: - Batch-size controller plumbing
+
+    private func recordBatchOutcome(_ outcome: SemanticBatchController.Outcome, plan: SemanticBatchController.Plan) async {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let transition = batchController.record(outcome, plan: plan, nowMs: nowMs)
+        Self.saveBatchControllerSnapshot(batchController.snapshot)
+        switch transition {
+        case .none:
+            return
+        case let .steppedUp(from, to):
+            Log.info("[SemanticIndexer] Batch size stepped up \(from) -> \(to)", category: .processing)
+            try? await database.recordMetricEvent(
+                metricType: .semanticIndexBatchSizeChange,
+                metadata: "{\"from\":\(from),\"to\":\(to),\"reason\":\"promoted\"}"
+            )
+        case let .reverted(from, to, reason):
+            Log.warning("[SemanticIndexer] Batch size reverted \(from) -> \(to) (\(reason))", category: .processing)
+            try? await database.recordMetricEvent(
+                metricType: .semanticIndexBatchSizeChange,
+                metadata: "{\"from\":\(from),\"to\":\(to),\"reason\":\"\(reason)\"}"
+            )
+        }
+    }
+
+    /// Rebuilds the controller if the ceiling default changed, keeping its persisted step/cap.
+    private func refreshBatchControllerCeiling(nowMs: Int64) {
+        let ceiling = Self.readBatchCeiling()
+        guard ceiling != batchControllerCeiling else { return }
+        var config = SemanticBatchController.Config()
+        config.ceiling = ceiling
+        batchControllerCeiling = ceiling
+        batchController = SemanticBatchController(config: config, restoring: batchController.snapshot, nowMs: nowMs)
+        Self.saveBatchControllerSnapshot(batchController.snapshot)
+        Log.info("[SemanticIndexer] Batch ceiling set to \(ceiling)", category: .processing)
+    }
+
+    private static func readBatchCeiling() -> Int {
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        let stored = defaults.integer(forKey: batchCeilingDefaultsKey)
+        return stored >= 5 ? min(stored, 12) : 12
+    }
+
+    private static func loadBatchControllerSnapshot() -> SemanticBatchController.Snapshot? {
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        guard let data = defaults.data(forKey: batchControllerSnapshotKey) else { return nil }
+        return try? JSONDecoder().decode(SemanticBatchController.Snapshot.self, from: data)
+    }
+
+    private static func saveBatchControllerSnapshot(_ snapshot: SemanticBatchController.Snapshot) {
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        if let data = try? JSONEncoder().encode(snapshot) { defaults.set(data, forKey: batchControllerSnapshotKey) }
+    }
+
+    private static func errorKind(of error: NSError) -> String {
+        if let kind = error.userInfo[OpenRouterClient.errorKindKey] as? String { return kind }
+        return error.domain == NSURLErrorDomain ? (error.code == NSURLErrorTimedOut ? "timeout" : "transport") : "other"
+    }
+
+    /// Maps a thrown error to what it says about batch size. Returns nil for errors that say nothing about it.
+    static func controllerOutcome(for error: NSError, sent: Int) -> SemanticBatchController.Outcome? {
+        if error.domain == NSURLErrorDomain {
+            switch error.code {
+            case NSURLErrorCancelled: return nil
+            case NSURLErrorTimedOut: return .timedOut(sent: sent)
+            default: return .availabilityFailure(sent: sent)
+            }
+        }
+        guard error.domain == "OpenRouterClient" else { return nil }
+        switch error.code {
+        case 400, 413, 422:
+            let message = error.localizedDescription.lowercased()
+            let sizeWords = ["image", "payload", "too large", "too many", "request size", "body", "exceed"]
+            return sizeWords.contains(where: message.contains) ? .sizeRejected(sent: sent) : .ignored
+        case 401, 402, 403:
+            return .ignored
+        default:
+            return .availabilityFailure(sent: sent)   // 408/429/5xx and embedded-200 errors
         }
     }
 

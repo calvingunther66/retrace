@@ -403,10 +403,8 @@ public actor ServiceContainer {
         Log.info("✓ Retention manager started", category: .app)
         LaunchTrace.mark("services.retention")
 
-        // 10b. Start semantic indexer (opt-in; polls but no-ops unless enabled in Settings)
-        await semanticIndexer.start()
-        Log.info("✓ Semantic indexer started", category: .app)
-        LaunchTrace.mark("services.semanticIndexer")
+        // 10b. AI visual semantic indexing is retired (unreliable provider, rate caps, never read by Ask AI):
+        // the indexer is intentionally not started. Existing descriptions stay in the database.
 
         // Capture is initialized when startCapture() is called
 
@@ -846,6 +844,7 @@ extension CaptureConfig {
         // Capture on window change - instantly capture when switching apps/windows
         let captureOnWindowChange = defaults.object(forKey: "captureOnWindowChange") as? Bool ?? true
         let captureOnMouseClick = defaults.object(forKey: "captureOnMouseClick") as? Bool ?? false
+        let inputEventLoggingEnabled = defaults.object(forKey: "inputEventLoggingEnabled") as? Bool ?? false
 
         return CaptureConfig(
             captureIntervalSeconds: captureIntervalSeconds,
@@ -859,7 +858,8 @@ extension CaptureConfig {
             redactWindowTitlePatterns: redactWindowTitlePatterns,
             redactBrowserURLPatterns: redactBrowserURLPatterns,
             captureOnWindowChange: captureOnWindowChange,
-            captureOnMouseClick: captureOnMouseClick
+            captureOnMouseClick: captureOnMouseClick,
+            inputEventLoggingEnabled: inputEventLoggingEnabled
         )
     }
 

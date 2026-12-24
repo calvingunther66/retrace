@@ -248,7 +248,7 @@ public actor CGWindowListCapture {
     private let redactionBlurRadius: Double = 400
     private let redactionMaskCornerRadius: CGFloat = 12
     private let redactionBorderWidth: CGFloat = 2
-    private let redactionCIContext = CIContext()
+    private let redactionCIContext = CIContext(options: [.cacheIntermediates: false])
     private var lastDisplaySurfaceBytes: Int64 = 0
     /// Shared colorspace, reused across BGRA conversions (one live CGImage per tick).
     private static let sharedBGRColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
@@ -835,20 +835,11 @@ public actor CGWindowListCapture {
     }
 
     private func firstMatchingPattern(in value: String, patterns: [String]) -> String? {
-        guard !value.isEmpty else { return nil }
-        for rawPattern in patterns {
-            let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard patternHasContent(pattern) else { continue }
-
-            if value.range(of: pattern, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
-                return pattern
-            }
-        }
-        return nil
+        ExclusionPatternMatcher.firstMatch(in: value, patterns: patterns)
     }
 
     private func patternHasContent(_ pattern: String) -> Bool {
-        pattern.contains(where: { !$0.isWhitespace })
+        ExclusionPatternMatcher.hasContent(pattern)
     }
 
     private func tracePrivateRedaction(_ : String) {}

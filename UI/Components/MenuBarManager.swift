@@ -330,14 +330,14 @@ public class MenuBarManager: ObservableObject {
         if decision.shouldQueueReplay {
             hasPendingCapturePulse = true
             if let trigger = notification.userInfo?["trigger"] as? String {
-                Log.debug("[MenuBarCaptureFeedback] Queued replay trigger=\(trigger)", category: .ui)
+                Log.verbose("[MenuBarCaptureFeedback] Queued replay trigger=\(trigger)", category: .ui)
             }
             return
         }
 
         guard decision.shouldAnimateImmediately else { return }
         if let trigger = notification.userInfo?["trigger"] as? String {
-            Log.debug("[MenuBarCaptureFeedback] Pulse trigger=\(trigger)", category: .ui)
+            Log.verbose("[MenuBarCaptureFeedback] Pulse trigger=\(trigger)", category: .ui)
         }
         animateCapturePulseWithCommonMode()
     }
@@ -356,7 +356,7 @@ public class MenuBarManager: ObservableObject {
         case .restoreCurrentIcon:
             updateIconForCurrentState()
         case .replayQueuedPulse:
-            Log.debug("[MenuBarCaptureFeedback] Replaying queued pulse", category: .ui)
+            Log.verbose("[MenuBarCaptureFeedback] Replaying queued pulse", category: .ui)
             DispatchQueue.main.async { [weak self] in
                 self?.animateCapturePulseWithCommonMode()
             }
@@ -1094,6 +1094,10 @@ public class MenuBarManager: ObservableObject {
         }
     }
 
+    @objc private func markUIIssue() {
+        UIDiagnostics.shared.mark()
+    }
+
     private func setupMenu() {
         let menu = NSMenu()
         let visibleDashboardContent = LaunchMenuRouting.visibleDashboardContent()
@@ -1187,6 +1191,12 @@ public class MenuBarManager: ObservableObject {
         )
         feedbackItem.image = NSImage.retraceSymbol("exclamationmark.bubble", pointSize: 14)
         menu.addItem(feedbackItem)
+
+        if UIDiagnostics.isEnabled {
+            let markItem = NSMenuItem(title: "Mark UI Issue (⌃⌥⌘M or ⇧⌥⌘M)", action: #selector(markUIIssue), keyEquivalent: "")
+            markItem.target = self
+            menu.addItem(markItem)
+        }
 
         menu.addItem(NSMenuItem.separator())
 

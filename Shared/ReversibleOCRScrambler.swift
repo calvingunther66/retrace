@@ -2,24 +2,32 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
-/// Deterministic block-permutation scrambler for OCR regions.
-/// The same key + frameID + nodeID always produces the same permutation.
+/// Reversible protection for OCR-redacted regions. Two mechanisms with very different strength:
+///
+/// - **Text** (`encryptOCRText` / `decryptOCRText`): AES-256-GCM under a key derived from the
+///   Keychain master key + frameID + nodeOrder. This is real authenticated encryption.
+/// - **Pixels** (`scramblePatchBGRA` / `descramblePatchBGRA`): OBFUSCATION, not encryption.
+///   A deterministic block permutation plus an XOR keystream, both driven by SplitMix64 seeded
+///   with only 64 bits of a SHA-256 digest. SplitMix64 is not a cryptographic generator (its
+///   state is recoverable from a single output, and flat-colour backgrounds leak keystream
+///   bytes directly), so this only deters casual viewing of the recording; it must not be
+///   described or relied on as encryption. It is a same-size, in-place transform, so the
+///   redacted region stays an ordinary image patch inside the video.
+///
+/// The same key + frameID + nodeID always produces the same permutation/keystream.
 public enum ReversibleOCRScrambler {
     private static let protectedTextPrefix = "rtx1."
     public static let settingsSuiteName = "io.retrace.app"
+
+    /// UserDefaults key (in `settingsSuiteName`) for the opt-in secret/PII scrubber for indexed
+    /// OCR text. Absent means off; there is no default-on path.
+    public static let secretScrubberEnabledDefaultsKey = "secretScrubberEnabled"
 
     /// Returns the current scramble secret derived from the Keychain-backed
     /// master key. Protected features must provision the master key before
     /// calling into scrambling.
     public static func currentAppWideSecret() -> String? {
         MasterKeyManager.currentScrambleSecret()
-    }
-
-    public static func appWideSecret() -> String {
-        guard let masterKeySecret = currentAppWideSecret() else {
-            preconditionFailure("Master key must exist before OCR scrambling is used.")
-        }
-        return masterKeySecret
     }
 
     public static func scramblePatchBGRA(
@@ -325,6 +333,8 @@ public enum ReversibleOCRScrambler {
         }
     }
 
+    /// XORs B/G/R with a SplitMix64 stream. Obfuscation only (see the type doc comment): the
+    /// generator is not cryptographically secure and the seed carries 64 bits.
     private static func applyPixelKeystream(
         patch: inout Data,
         width: Int,

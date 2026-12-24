@@ -131,6 +131,7 @@ public struct SpotlightSearchOverlay: View {
     // MARK: - Body
 
     public var body: some View {
+        let _ = UIDiagnostics.render("SpotlightSearchOverlay.body")
         ZStack {
             // Backdrop - also dismisses dropdowns if open
             // Only show backdrop when expanded
@@ -167,6 +168,14 @@ public struct SpotlightSearchOverlay: View {
                                 OpenRouterAIAnswerView(viewModel: viewModel) { citation in
                                     if let match = viewModel.results?.results.first(where: { $0.id.value == citation.frameID }) {
                                         onResultSelected(match, viewModel.searchQuery)
+                                    } else {
+                                        // Agent-found frames are not in the visible results; look the frame up directly.
+                                        let query = viewModel.searchQuery
+                                        Task {
+                                            if let match = await viewModel.resultForCitation(citation) {
+                                                await MainActor.run { onResultSelected(match, query) }
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 20)

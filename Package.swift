@@ -22,6 +22,7 @@ let package = Package(
         .library(name: "Shared", targets: ["Shared"]),
         .library(name: "Database", targets: ["Database"]),
         .library(name: "Storage", targets: ["Storage"]),
+        .library(name: "Export", targets: ["Export"]),
         .library(name: "Capture", targets: ["Capture"]),
         .library(name: "Processing", targets: ["Processing"]),
         .library(name: "Search", targets: ["Search"]),
@@ -33,6 +34,7 @@ let package = Package(
         .executable(name: "RetraceAppleScriptHelper", targets: ["RetraceAppleScriptHelper"]),
         .executable(name: "TestMostRecentFrame", targets: ["TestMostRecentFrame"]),
         .executable(name: "QueryRewindApps", targets: ["QueryRewindApps"]),
+        .executable(name: "retrace-cli", targets: ["RetraceCLI"]),
     ],
     dependencies: [
         // SQLCipher for reading encrypted Rewind database and encrypted storage
@@ -104,6 +106,22 @@ let package = Package(
             name: "StorageTests",
             dependencies: ["Storage", "Shared"],
             path: "Storage/Tests"
+        ),
+
+        // MARK: - Export module (privacy-filtered input-event + frame export; used by retrace-cli)
+        .target(
+            name: "Export",
+            dependencies: ["Shared", "Database", "Storage"],
+            path: "Export",
+            exclude: [
+                "Tests",
+                "AGENTS.md"
+            ]
+        ),
+        .testTarget(
+            name: "ExportTests",
+            dependencies: ["Export", "Database", "Storage", "Shared"],
+            path: "Export/Tests"
         ),
 
         // MARK: - Capture module
@@ -371,6 +389,29 @@ let package = Package(
                 "App"
             ],
             path: "Sources/TestMostRecentFrame"
+        ),
+
+        // MARK: - AI search / indexing command-line harness (operates on a snapshot DB)
+        .executableTarget(
+            name: "RetraceCLI",
+            dependencies: [
+                "Shared",
+                "Database",
+                "Search",
+                "Processing",
+                "Storage",
+                "Export"
+            ],
+            path: "Sources/RetraceCLI",
+            linkerSettings: [
+                // Processing links libllama/libwhisper via @rpath. Without these the CLI aborts in dyld
+                // ("Library not loaded: @rpath/libllama.0.dylib") unless DYLD_LIBRARY_PATH happens to be set,
+                // which killed it three times when launched outside scripts/retracectl.sh.
+                .unsafeFlags([
+                    "-Xlinker", "-rpath", "-Xlinker", Context.packageDirectory + "/Vendors/llama/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", Context.packageDirectory + "/Vendors/whisper/lib"
+                ])
+            ]
         ),
 
         // MARK: - Query Rewind apps utility

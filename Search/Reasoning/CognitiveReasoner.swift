@@ -1,15 +1,19 @@
 import Foundation
 import Shared
 
-/// Multi-hop associative retrieval orchestrator and reasoning engine for "Ask AI".
+/// Multi-hop associative retrieval orchestrator for "Ask AI" context.
 ///
-/// Replaces naive keyword context dumping with a 3-hop associative memory expansion:
-/// 1. Direct Hybrid Candidates (Lexical + Vector)
-/// 2. Temporal Neighborhood Expansion (±60s causal context)
-/// 3. Entity Graph Expansion (co-occurring files, URLs, tickets, collaborators)
+/// Replaces naive keyword context dumping with a 3-hop associative expansion:
+/// 1. Direct lexical candidates (FTS5 over OCR text, terms ORed for natural-language questions).
+///    This hop is lexical only: it does not consult the dense vector index.
+/// 2. Entity Graph Expansion (frames sharing co-occurring files, URLs, tickets, collaborators
+///    with entities matching the query).
+/// 3. Temporal Neighborhood Expansion (±60s of the top few direct/entity frames).
 ///
-/// Formats the context into an information-dense chronological storyboard grouped by Episode,
-/// and streams synthesized reasoning with verified jump-citations.
+/// Frames are selected in priority order (direct hits first, then alternating entity/temporal
+/// frames), and formatted into a chronological storyboard grouped by Episode. `streamAnswer`
+/// only forwards that context to OpenRouter and streams the reply back; it does not verify the
+/// model's `[Frame #ID]` citations (see `OpenRouterClient.extractCitations` for resolving them).
 public actor CognitiveReasoner: CognitiveReasonerProtocol {
 
     // MARK: - Dependencies
@@ -53,7 +57,8 @@ public actor CognitiveReasoner: CognitiveReasonerProtocol {
             offset: 0
         )) ?? []
 
-        var candidateFrameIDs = initialMatches.map { (m: FTSMatch) -> Int64 in m.frameID.value }
+        // Hop-1 direct FTS hits are the strongest evidence and must survive the final cut.
+        let directFrameIDs = initialMatches.map { (m: FTSMatch) -> Int64 in m.frameID.value }
 
         // Hop 2: Entity Graph Expansion
         // Check if query or individual tokens match known entities
@@ -67,27 +72,42 @@ public actor CognitiveReasoner: CognitiveReasonerProtocol {
             }
         }
 
+        var entityFrameIDs: [Int64] = []
         for ent in entityCandidates {
             let entityFrames = (try? await entityMesh.findFramesForEntity(normalizedValue: ent.normalizedValue, limit: 15)) ?? []
-            candidateFrameIDs.append(contentsOf: entityFrames)
+            entityFrameIDs.append(contentsOf: entityFrames)
         }
 
         // Hop 3: Temporal Neighborhood Expansion
         // For top candidate frames, pull surrounding keyframes (±60s) to capture causal context
-        var expandedFrameIDs = Set<Int64>(candidateFrameIDs)
-        for focalID in candidateFrameIDs.prefix(5) {
+        var neighborFrameIDs: [Int64] = []
+        for focalID in (directFrameIDs + entityFrameIDs).prefix(5) {
             if let focalFrame = try await database.getFrame(id: FrameID(value: focalID)) {
                 let startNeighbor = focalFrame.timestamp.addingTimeInterval(-60)
                 let endNeighbor = focalFrame.timestamp.addingTimeInterval(60)
 
                 let neighbors = (try? await database.getFrames(from: startNeighbor, to: endNeighbor, limit: 10)) ?? []
-                for n in neighbors {
-                    expandedFrameIDs.insert(n.id.value)
-                }
+                neighborFrameIDs.append(contentsOf: neighbors.map { $0.id.value })
             }
         }
 
-        let resolvedFrameIDs = Array(expandedFrameIDs.prefix(maxFrames))
+        // Ordered, de-duplicated selection. (This used to be `Array(Set(...).prefix(maxFrames))`,
+        // whose arbitrary iteration order dropped most of the direct FTS hits — on a 157k-frame
+        // DB only 1–9 of 20 survived into the final context.) Direct hits keep priority; the
+        // remaining slots alternate between entity-graph frames and temporal neighbors so neither
+        // hop starves the other.
+        var resolvedFrameIDs: [Int64] = []
+        var seen = Set<Int64>()
+        func take(_ id: Int64) {
+            guard resolvedFrameIDs.count < maxFrames, seen.insert(id).inserted else { return }
+            resolvedFrameIDs.append(id)
+        }
+        directFrameIDs.forEach(take)
+        for i in 0..<max(entityFrameIDs.count, neighborFrameIDs.count) {
+            if i < entityFrameIDs.count { take(entityFrameIDs[i]) }
+            if i < neighborFrameIDs.count { take(neighborFrameIDs[i]) }
+            if resolvedFrameIDs.count >= maxFrames { break }
+        }
 
         // Build Storyboard Frames
         var storyboardFrames: [CognitiveStoryboardFrame] = []

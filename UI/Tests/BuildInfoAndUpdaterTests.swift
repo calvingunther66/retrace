@@ -99,6 +99,24 @@ final class UpdaterManagerVersionResolutionTests: XCTestCase {
     }
 }
 
+final class UpdaterManagerDevBuildGuardTests: XCTestCase {
+    func testShouldInitializeUpdaterIsDisabledInDebugBuilds() {
+        XCTAssertFalse(UpdaterManager.shouldInitializeUpdater(isDebugBuild: true, isDevBuild: false))
+    }
+
+    func testShouldInitializeUpdaterIsDisabledInLocalDevBuilds() {
+        XCTAssertFalse(UpdaterManager.shouldInitializeUpdater(isDebugBuild: false, isDevBuild: true))
+    }
+
+    func testShouldInitializeUpdaterIsDisabledWhenBothDebugAndDev() {
+        XCTAssertFalse(UpdaterManager.shouldInitializeUpdater(isDebugBuild: true, isDevBuild: true))
+    }
+
+    func testShouldInitializeUpdaterIsEnabledOnlyForReleaseNonDevBuilds() {
+        XCTAssertTrue(UpdaterManager.shouldInitializeUpdater(isDebugBuild: false, isDevBuild: false))
+    }
+}
+
 final class AppRelaunchPathSelectionTests: XCTestCase {
     func testPreferredRelaunchPathUsesCurrentAppBundleWhenInstalledAppAlsoExists() {
         XCTAssertEqual(

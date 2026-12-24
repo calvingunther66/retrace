@@ -46,7 +46,7 @@ extension SettingsView {
     var phraseLevelRedactionCard: some View {
         ModernSettingsCard(title: "Phrase Level Redaction", icon: "text.viewfinder") {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Redact matching OCR text with reversible scrambling from manual keywords.")
+                Text("Hide matching text from search and the timeline. The text itself is encrypted with your master key; the matching area of the recording is only obfuscated by a reversible scramble (not encryption), so it deters casual viewing but is not a security boundary.")
                     .font(.retraceMeta)
                     .foregroundColor(.retraceMuted)
 
@@ -54,7 +54,7 @@ extension SettingsView {
                     ModernToggleRow(
                         title: "Redact on Keyword",
                         subtitle: hasMasterKeyInKeychain
-                            ? "Scramble matching OCR text using the master key stored in Keychain"
+                            ? "Hide matching text and obfuscate its pixels; the original text is encrypted with the master key stored in Keychain"
                             : "Requires creating a master key in Keychain before this feature can turn on",
                         isOn: phraseLevelRedactionBinding
                     )
@@ -137,7 +137,28 @@ extension SettingsView {
                         }
                     }
                 }
+
+                redactionSettingsSubcard {
+                    SecretScrubberToggleRow(hasMasterKey: hasMasterKeyInKeychain) { enabled in
+                        recordSecretScrubberToggleMetric(enabled: enabled)
+                    }
+                }
             }
+        }
+    }
+
+    func recordSecretScrubberToggleMetric(enabled: Bool) {
+        Task {
+            let payload: [String: Any] = [
+                "enabled": enabled,
+                "hasMasterKey": hasMasterKeyInKeychain,
+                "source": "settings"
+            ]
+            let metadata = Self.inPageURLMetricMetadata(payload)
+            try? await coordinatorWrapper.coordinator.recordMetricEvent(
+                metricType: .secretScrubberToggle,
+                metadata: metadata
+            )
         }
     }
 
@@ -230,5 +251,41 @@ extension SettingsView {
             RoundedRectangle(cornerRadius: .radiusSm, style: .continuous)
                 .stroke(Color.retraceBorderStrong, lineWidth: 1)
         )
+    }
+}
+
+/// Opt-in toggle for the pattern-based secret/card scrubber. Standalone view (own
+/// `@AppStorage`) because extensions on `SettingsView` cannot add stored properties.
+/// Off by default; the key is read by `FrameProcessingQueue` for each new capture.
+struct SecretScrubberToggleRow: View {
+    @AppStorage(
+        ReversibleOCRScrambler.secretScrubberEnabledDefaultsKey,
+        store: UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName)
+    ) private var isEnabled = false
+
+    let hasMasterKey: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        ModernToggleRow(
+            title: "Scrub secrets and card numbers",
+            subtitle: subtitle,
+            isOn: Binding(
+                get: { isEnabled },
+                set: { newValue in
+                    guard newValue != isEnabled else { return }
+                    isEnabled = newValue
+                    onChange(newValue)
+                }
+            )
+        )
+    }
+
+    private var subtitle: String {
+        let behavior = "Replaces API keys, tokens, private keys, credentialed URLs and card numbers in searchable text with [REDACTED:type] placeholders. Pattern-based: it can miss secrets and occasionally flag harmless text. Applies to new captures only."
+        if hasMasterKey {
+            return behavior + " Matching lines are also scrambled in the recording, and you can reveal them with your master key."
+        }
+        return behavior + " Without a master key the originals are not kept, so they cannot be revealed later."
     }
 }

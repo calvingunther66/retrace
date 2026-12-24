@@ -1,488 +1,204 @@
 # CAPTURE Agent Instructions
 
-You are responsible for the **Capture** module of Retrace. Your job is to implement screen capture using **CGWindowListCapture**, frame deduplication, and app metadata extraction.
+You are responsible for the **Capture** module of Retrace: event-driven screen capture via the legacy **CGWindowList / CoreGraphics** APIs, window/private-window redaction, frame deduplication, and app/URL metadata extraction.
 
-**Status**: ✅ Fully implemented using CGWindowListCapture API (legacy, no privacy indicator). No audio capture yet.
+**Status**: Implemented and in production use. **There is no ScreenCaptureKit capture path** (no `SCStream`; the purple privacy indicator never appears). ScreenCaptureKit is used only for `SCShareableContent` queries (display enumeration in `DisplayMonitor`, the permission request in `PermissionChecker`) and the `SCWindow` overload of `PrivateWindowDetector`; the dormant `Audio/SystemAudio` capture also uses it. Audio capture exists in `Audio/` but is **dormant** (compiled, not wired into `ServiceContainer`).
 
 ## Your Directory
 
 ```
 Capture/
-├── CaptureManager.swift           # Main CaptureProtocol implementation
+├── CaptureManager.swift           # CaptureProtocol implementation: priority capture scheduler + dedup pipeline
 ├── ScreenCapture/
-│   ├── CGWindowListCapture.swift  # Legacy CGWindowList API wrapper
-│   ├── DisplayMonitor.swift       # Track available displays
-│   ├── DisplaySwitchMonitor.swift # Detect display changes
-│   ├── MouseClickMonitor.swift    # Post-dispatch left-click capture monitor
-│   ├── ScreenLockStateMonitor.swift # Lock/screensaver state tracking
-│   ├── PrivateWindowMonitor.swift # Detect private browsing
-│   └── PermissionChecker.swift    # Screen recording permission
+│   ├── CGWindowListCapture.swift  # One-shot capture (CGDisplayCreateImage) + per-capture exclusion/redaction
+│   ├── DisplayMonitor.swift       # Display enumeration, active-display resolution
+│   ├── DisplaySwitchMonitor.swift # NSWorkspace + AX observers: window/app/display change events
+│   │                              #   (includes DisplaySwitchAXRegistry: token registry guarding AX C callbacks)
+│   ├── MouseClickMonitor.swift    # Listen-only CGEvent tap for left-mouse-up (needs Input Monitoring)
+│   ├── ExclusionPatternMatcher.swift # Case/diacritic-insensitive substring matching shared by capture redaction and input logging
+│   ├── PermissionChecker.swift    # Screen Recording preflight/request (CGPreflightScreenCaptureAccess)
+│   ├── PermissionMonitor.swift    # Polls Screen Recording + Accessibility, cached status, safe AX wrappers
+│   ├── ScreenLockStateMonitor.swift # Lock / screensaver / display-asleep state via distributed notifications
+│   ├── PrivateWindowDetector.swift  # Private/incognito detection (AXTitle markers, browser-mode AppleScript)
+│   └── PrivateWindowMonitor.swift   # UNREFERENCED (see below)
+├── Input/                         # Input event logging (clicks, scrolls, shortcuts, typing counts), off by default
+│   ├── InputEventModels.swift     # RawInputEvent/InputModifiers/InputButton: tap-level records (key codes + flags, never characters)
+│   ├── InputKeyNames.swift        # ANSI virtual-key-code -> name table + special-key set (shortcut spelling only)
+│   ├── InputEventAggregator.swift # Pure state machine: click pairing (+drag rejection), scroll bursts, shortcuts, typing counts
+│   ├── InputContext.swift         # InputContext + InputContextProviding (display, window, AX) seam
+│   ├── LiveInputContextProvider.swift # Real display layout, window-under-pointer, AX hit-test + capped clickable-element snapshot
+│   ├── InputPrivacyPolicy.swift   # Fail-closed event policy (secure field/excluded app/window/private window), stats, event builder
+│   └── InputEventMonitor.swift    # Actor + listen-only CGEvent tap (mouse, scroll, key-down); pump/completion split
 ├── Deduplication/
-│   ├── FrameDeduplicator.swift    # DeduplicationProtocol implementation
-│   └── PerceptualHash.swift       # dHash (difference hash) for comparison
+│   ├── FrameDeduplicator.swift    # DeduplicationProtocol impl: sampled-pixel similarity (used in production)
+│   └── PerceptualHash.swift       # dHash helper; currently UNREFERENCED anywhere in the repo
 ├── Metadata/
-│   ├── AppInfoProvider.swift      # Get active app info via NSWorkspace
-│   └── BrowserURLExtractor.swift  # Extract URL from browsers (AX API)
+│   ├── AppInfoProvider.swift      # Frontmost app/window context (CGWindowList first, AX title fallback)
+│   └── BrowserURLExtractor.swift  # Browser URL via AX, with BrowserURLAppleScriptCoordinator
+│                                  #   (cache, in-flight join, timeout/denied/syntax cooldowns)
 ├── AppleScriptHelper/
-│   └── main.swift                 # Standalone `RetraceAppleScriptHelper` executable target: runs a given
-│                                   # AppleScript source via NSAppleScript. Launched as a subprocess by
-│                                   # BrowserURLExtractor (instead of /usr/bin/osascript) so AppleEvents
-│                                   # don't run on Retrace's own process, which would flash a Dock icon.
-└── Tests/
-    ├── AccessibilityInspectorTest.swift
-    ├── BrowserURLAppleScriptCoordinatorTests.swift
-    ├── CaptureTriggerSchedulingTests.swift
-    └── DeduplicationTests.swift
+│   └── main.swift                 # Separate `RetraceAppleScriptHelper` executable target (excluded from the
+│                                  #   Capture target in Package.swift). Runs one AppleScript source via
+│                                  #   NSAppleScript with activation policy .prohibited, launched as a subprocess
+│                                  #   by BrowserURLExtractor instead of /usr/bin/osascript so AppleEvents do not
+│                                  #   flash a Dock icon on Retrace's own process.
+├── Audio/                         # DORMANT: audio capture (see "Audio" below)
+│   ├── AudioCaptureManager.swift  # AudioCaptureProtocol implementation
+│   ├── ConsentDialogHelper.swift  # Consent dialog + menu bar helper
+│   ├── FormatConversion/AudioFormatConverter.swift
+│   ├── MeetingDetection/MeetingDetector.swift
+│   ├── Microphone/MicrophoneAudioCapture.swift
+│   └── SystemAudio/SystemAudioCapture.swift   # ScreenCaptureKit audio-only stream
+└── Tests/                         # CaptureTests target (path: Capture/Tests)
+    ├── AccessibilityInspectorTest.swift          # Interactive-only (skips unless RUN_INTERACTIVE_ACCESSIBILITY_INSPECTOR=1) + browser recognizer check
+    ├── BrowserURLAppleScriptCoordinatorTests.swift # Cache/cooldown/in-flight-join behavior, browser recognition, AX URL normalization
+    ├── CaptureBlockDetectionTests.swift          # loginwindow / screensaver capture-block reasons
+    ├── CaptureTriggerSchedulingTests.swift       # Scheduler priorities, settle delay, refractory, click/window-change races; MouseClickMonitorTests
+    ├── DeduplicationTests.swift                  # FrameDeduplicator similarity/keep rules, mouse-movement keep rule
+    ├── DisplaySwitchAXRegistryTests.swift        # AX callback token registry: stale/garbage refcons are inert (use-after-free regression)
+    ├── InputEventAggregatorTests.swift           # Click/scroll/shortcut/typing rules, secure-input discard, key-name table
+    ├── InputEventMonitorTests.swift              # Monitor flow with fake tap + context, privacy policy, real-CGEvent -> RawInputEvent conversion
+    ├── LiveInputContextProviderTests.swift       # Real display layout / window / geometry (no AX permission assumed)
+    ├── TestLogger.swift
+    └── _future/
+        └── PrivateWindowDetectorTests.swift      # Despite the name, picked up by CaptureTests (see below)
 ```
+
+### Files that look live but are not
+
+- `ScreenCapture/PrivateWindowMonitor.swift` (`actor PrivateWindowMonitor`) is **unreferenced** (`grep -rn PrivateWindowMonitor` finds only its own declaration). Private-window redaction runs inside `CGWindowListCapture.computeExcludedWindowIDs` on every capture via `PrivateWindowDetector`; it does not use this monitor.
+- `Deduplication/PerceptualHash.swift` (dHash) is **unreferenced**. `FrameDeduplicator` does its own sampled-pixel comparison. Do not describe the dedup path as perceptual hashing.
+- `Tests/_future/` is **not excluded** from the `CaptureTests` target. `Package.swift` sets `exclude: ["_future"]` only for `DatabaseTests`; `CaptureTests` has `path: "Capture/Tests"` with no `exclude`, so SwiftPM compiles `Tests/_future/PrivateWindowDetectorTests.swift` along with the rest (the `Capture` library target excludes the whole `Tests` dir, which is a different thing). The name is misleading: treat `_future` here as ordinary tests. Derived from `Package.swift`; not confirmed by a test run. Other modules' `_future` dirs (`Database/Tests/_future`, `Processing/Tests/_future`) are separate and must be checked in their own targets.
 
 ## System Requirements
 
-- **macOS 13.0+** required
-- **Apple Silicon only** (M1/M2/M3) - Intel not supported
-- **Permissions**: Screen Recording + Accessibility
+- **macOS 13.0+**, **Apple Silicon only**
+- **Permissions**: Screen Recording (required), Accessibility (required for app/window context and private-window detection; also what lets input logging record *what* was clicked and verify secure fields), Input Monitoring (optional; click-triggered capture and input event logging), Automation/AppleEvents (optional; browser URL / private-mode AppleScript)
 
 ## Protocols You Must Implement
 
-### 1. `CaptureProtocol` (from `Shared/Protocols/CaptureProtocol.swift`)
-- Permission checking
-- Start/stop capture
-- Frame streaming via `AsyncStream<CapturedFrame>`
-- Display info
+### `CaptureProtocol` (from `Shared/Protocols/CaptureProtocol.swift`)
+- `hasPermission` / `requestPermission`
+- `startCapture(config:)` / `stopCapture()` / `updateConfig(_:)` / `getConfig()`
+- `frameStream: AsyncStream<CapturedFrame>` (already deduplicated)
+- `getAvailableDisplays()` / `getFocusedDisplay()`
+
+### `DeduplicationProtocol`
+Implemented by `FrameDeduplicator`.
 
 ## Key Implementation Details
 
-### 1. CGWindowListCapture Setup (Current Implementation)
-
-**Why CGWindowListCapture instead of ScreenCaptureKit?**
-- No purple privacy indicator
-- Works via polling instead of streaming
-- Legacy API but still functional on macOS 13+
-- Filters excluded apps on EVERY capture
-
-```swift
-import Foundation
-import CoreGraphics
-import AppKit
-
-public actor CGWindowListCapture {
-    private var timer: Timer?
-    private var isActive = false
-    private var currentConfig: CaptureConfig?
-
-    var onFrameCaptured: (@Sendable (CapturedFrame) -> Void)?
-
-    func startCapture(
-        config: CaptureConfig,
-        frameContinuation: AsyncStream<CapturedFrame>.Continuation,
-        displayID: CGDirectDisplayID? = nil
-    ) async throws {
-        guard !isActive else { return }
-
-        self.currentConfig = config
-        self.isActive = true
-
-        self.onFrameCaptured = { frame in
-            frameContinuation.yield(frame)
-        }
-
-        let targetDisplayID = displayID ?? CGMainDisplayID()
-
-        // Start timer-based capture
-        let timer = Timer.scheduledTimer(
-            withTimeInterval: config.captureIntervalSeconds,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in
-                try? await self?.captureFrame(displayID: targetDisplayID)
-            }
-        }
-
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-    }
-
-    private func captureFrame(displayID: CGDirectDisplayID) async throws {
-        // Get excluded windows
-        let excludedWindows = getExcludedWindowIDs(config: currentConfig!)
-
-        // Option 1: Try array-based capture (filters specific windows)
-        var cgImage: CGImage?
-        if !excludedWindows.isEmpty {
-            cgImage = CGWindowListCreateImage(
-                .null,
-                .optionOnScreenOnly,
-                kCGNullWindowID,
-                .bestResolution
-            )
-        }
-
-        // Option 2: Fallback to full capture with manual masking
-        if cgImage == nil {
-            cgImage = CGWindowListCreateImage(
-                .null,
-                .optionOnScreenOnly,
-                kCGNullWindowID,
-                .bestResolution
-            )
-        }
-
-        guard let image = cgImage else {
-            throw CaptureError.captureSessionFailed(underlying: "Failed to capture")
-        }
-
-        // Convert to frame data
-        let frame = try convertToFrame(image: image, displayID: displayID)
-        onFrameCaptured?(frame)
-    }
-
-    private func getExcludedWindowIDs(config: CaptureConfig) -> [CGWindowID] {
-        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[CFString: Any]] else {
-            return []
-        }
-
-        var excluded: [CGWindowID] = []
-
-        for window in windowList {
-            // Check if window belongs to excluded app
-            if let ownerName = window[kCGWindowOwnerName] as? String,
-               config.excludedAppBundleIDs.contains(where: { ownerName.contains($0) }) {
-                if let windowID = window[kCGWindowNumber] as? CGWindowID {
-                    excluded.append(windowID)
-                }
-            }
-
-            // Check for private browsing windows
-            if let windowName = window[kCGWindowName] as? String {
-                if windowName.contains("Private") || windowName.contains("Incognito") {
-                    if let windowID = window[kCGWindowNumber] as? CGWindowID {
-                        excluded.append(windowID)
-                    }
-                }
-            }
-        }
-
-        return excluded
-    }
-
-    func stopCapture() async throws {
-        timer?.invalidate()
-        timer = nil
-        isActive = false
-    }
-}
-```
-
-### 2. Permission Checking
-
-```swift
-public struct PermissionChecker {
-    public static func hasScreenRecordingPermission() -> Bool {
-        // Check by attempting to get window list
-        let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-        return windowList != nil
-    }
-
-    public static func requestPermission() {
-        // Trigger permission dialog by attempting capture
-        _ = CGWindowListCreateImage(
-            CGRect.null,
-            .optionOnScreenOnly,
-            kCGNullWindowID,
-            .bestResolution
-        )
-    }
-}
-```
-
-### 3. Frame Deduplication (Perceptual Hashing)
-
-**Implementation**: dHash (difference hash) for ~95% deduplication rate
-
-```swift
-public struct FrameDeduplicator {
-    public func shouldKeepFrame(
-        _ frame: CapturedFrame,
-        comparedTo reference: CapturedFrame?,
-        threshold: Double
-    ) -> Bool {
-        guard let reference = reference else { return true }
-
-        // Quick size check
-        if frame.width != reference.width || frame.height != reference.height {
-            return true
-        }
-
-        // Compare perceptual hashes
-        let similarity = computeSimilarity(frame, reference)
-
-        // Keep frame if dissimilar enough (inverse of threshold)
-        return similarity < threshold
-    }
-
-    public func computeHash(for frame: CapturedFrame) -> UInt64 {
-        // dHash (difference hash):
-        // 1. Resize to 9x8 (72 pixels)
-        // 2. Convert to grayscale
-        // 3. Compare adjacent pixels horizontally
-        // 4. Create 64-bit hash (8 rows × 8 comparisons)
-
-        let resized = resizeImage(frame.imageData, width: frame.width, height: frame.height, toSize: (9, 8))
-        let grayscale = toGrayscale(resized)
-
-        var hash: UInt64 = 0
-        for row in 0..<8 {
-            for col in 0..<8 {
-                let idx = row * 9 + col
-                let left = grayscale[idx]
-                let right = grayscale[idx + 1]
-
-                if left > right {
-                    let bitPosition = row * 8 + col
-                    hash |= (1 << bitPosition)
-                }
-            }
-        }
-
-        return hash
-    }
-
-    public func computeSimilarity(_ frame1: CapturedFrame, _ frame2: CapturedFrame) -> Double {
-        let hash1 = computeHash(for: frame1)
-        let hash2 = computeHash(for: frame2)
-
-        // Hamming distance (number of differing bits)
-        let xor = hash1 ^ hash2
-        let differentBits = xor.nonzeroBitCount
-
-        // Similarity = 1.0 (identical) to 0.0 (completely different)
-        return 1.0 - (Double(differentBits) / 64.0)
-    }
-}
-```
-
-**Performance**: ~95% of frames are duplicates and filtered out, drastically reducing storage and processing load.
-
-### 4. App Info Provider
-
-Extract metadata about the frontmost application:
-
-```swift
-import AppKit
-import ApplicationServices
-
-public struct AppInfoProvider {
-    public func getFrontmostAppInfo() -> AppInfo? {
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return nil
-        }
-
-        let bundleID = frontApp.bundleIdentifier ?? ""
-        let name = frontApp.localizedName ?? ""
-
-        // Get window title via Accessibility API (requires permission)
-        let windowTitle = getWindowTitle(for: frontApp.processIdentifier)
-
-        // Get browser URL if applicable
-        var browserURL: String?
-        if ["com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox", "com.brave.Browser"].contains(bundleID) {
-            browserURL = BrowserURLExtractor().getURL(bundleID: bundleID, pid: frontApp.processIdentifier)
-        }
-
-        return AppInfo(
-            bundleID: bundleID,
-            name: name,
-            windowTitle: windowTitle,
-            browserURL: browserURL
-        )
-    }
-
-    private func getWindowTitle(for pid: pid_t) -> String? {
-        let appRef = AXUIElementCreateApplication(pid)
-        var windowValue: CFTypeRef?
-
-        guard AXUIElementCopyAttributeValue(appRef, kAXFocusedWindowAttribute as CFString, &windowValue) == .success,
-              let window = windowValue else {
-            return nil
-        }
-
-        var titleValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &titleValue) == .success,
-              let title = titleValue as? String else {
-            return nil
-        }
-
-        return title
-    }
-}
-```
-
-### 5. Browser URL Extraction
-
-Extract active URL from Safari, Chrome, Firefox, etc. using Accessibility API:
-
-```swift
-public struct BrowserURLExtractor {
-    public func getURL(bundleID: String, pid: pid_t) -> String? {
-        switch bundleID {
-        case "com.apple.Safari":
-            return getSafariURL(pid: pid)
-        case "com.google.Chrome", "com.brave.Browser":
-            return getChromeURL(pid: pid)
-        case "org.mozilla.firefox":
-            return getFirefoxURL(pid: pid)
-        default:
-            return nil
-        }
-    }
-
-    private func getSafariURL(pid: pid_t) -> String? {
-        // Navigate Accessibility hierarchy to find URL field
-        // Safari: Window → Toolbar → URL text field
-        // Implementation depends on Safari's AX structure
-        return nil
-    }
-
-    private func getChromeURL(pid: pid_t) -> String? {
-        // Chrome: Window → Address bar
-        return nil
-    }
-}
-```
-
-### 6. Excluded Apps Configuration
-
-Default apps to exclude from capture:
-
-```swift
-public static let defaultExcludedApps: Set<String> = [
-    "com.agilebits.onepassword7",
-    "com.bitwarden.desktop",
-    "com.lastpass.LastPass",
-    "app.getdash.dash",
-    "com.apple.SecurityAgent",
-    "com.apple.loginwindow"
-]
-```
-
-### 7. Private Window Detection
-
-Detect and exclude private browsing windows:
-
-```swift
-public actor PrivateWindowMonitor {
-    public func isPrivateWindow(windowInfo: [CFString: Any]) -> Bool {
-        guard let windowName = windowInfo[kCGWindowName] as? String else {
-            return false
-        }
-
-        // Safari: "Private Browsing"
-        // Chrome: "Incognito"
-        // Firefox: "Private Browsing"
-        return windowName.contains("Private") ||
-               windowName.contains("Incognito") ||
-               windowName.contains("InPrivate")
-    }
-}
-```
-
-## Capture Manager Pipeline
-
-```swift
-public actor CaptureManager: CaptureProtocol {
-    private let cgCapture: CGWindowListCapture
-    private let deduplicator: FrameDeduplicator
-    private var lastFrame: CapturedFrame?
-    private var config: CaptureConfig = .default
-
-    private var frameContinuation: AsyncStream<CapturedFrame>.Continuation?
-
-    public func startCapture(config: CaptureConfig) async throws {
-        self.config = config
-
-        let (stream, continuation) = AsyncStream<CapturedFrame>.makeStream()
-        self.frameContinuation = continuation
-
-        // Start CGWindowListCapture with deduplication
-        try await cgCapture.startCapture(config: config, frameContinuation: continuation)
-
-        // Process frames with deduplication
-        Task {
-            for await frame in stream {
-                if config.deduplicationEnabled {
-                    if deduplicator.shouldKeepFrame(frame, comparedTo: lastFrame, threshold: config.deduplicationThreshold) {
-                        lastFrame = frame
-                        frameContinuation?.yield(frame)
-                    }
-                } else {
-                    frameContinuation?.yield(frame)
-                }
-            }
-        }
-    }
-
-    public func stopCapture() async throws {
-        try await cgCapture.stopCapture()
-        frameContinuation?.finish()
-    }
-}
-```
+### 1. Capture scheduling (`CaptureManager`)
+
+There is **no `Timer.scheduledTimer` poll**. `CaptureManager` (an actor) keeps at most one `pendingCapture` and one `scheduledCaptureTask` (`Task.sleep(for:)` until `fireTime`). Triggers carry a priority, and a higher-priority request replaces a lower-priority pending one:
+
+| Trigger | Priority | Settle delay | Source |
+| --- | --- | --- | --- |
+| `interval` | 1 | 0 s | Re-armed after every capture attempt (`scheduleNextIntervalCapture`) |
+| `windowChange` | 2 | 0.15 s | `DisplaySwitchMonitor` app-activation / AX-activation events (gated by `captureOnWindowChange`) |
+| `mouseClick` | 3 | 0.15 s | `MouseClickMonitor` left-mouse-up (gated by `captureOnMouseClick`, default off) |
+| `inputPre` | 4 | 0 s | `InputEventMonitor` mouse-down (gated by `inputEventLoggingEnabled`, default off). **Bypasses the refractory window** (but still yields to an executing capture) and does **not** start one |
+| `inputPost` | 3 | 0.15 s | A logged action finished (click/scroll/shortcut/typing), gated by `inputEventLoggingEnabled`. Skipped for left clicks when `captureOnMouseClick` already covers them |
+
+(`CaptureSchedulingConfiguration.production`: settle delays 0.15 s for click and window change, 0 for interval; `minimumInterCaptureInterval` 0.3 s refractory; first interval capture fires immediately on start.) Equal priority: the later `fireTime` wins.
+
+- **Refractory**: requests whose fire time falls within 0.3 s of the last actual capture are dropped (not buffered). The window is anchored to the last *non-`inputPre`* capture (`lastRefractoryAnchorTime`), so the forced mouse-down frame cannot swallow the settled post-click capture 230 ms later. Requests arriving while a capture is executing are dropped, except the self-rescheduled interval capture (`bypassRefractoryDrop`).
+- **Pressure scaling**: the interval is `captureIntervalSeconds` x1 (nominal), **x2.5** (elevated) or **x5** (critical), from `ResourcePressureMonitor.shared.currentLevel`, read when the next interval capture is scheduled.
+- `captureIntervalSeconds <= 0` turns off periodic capture; at least one automatic trigger must stay enabled (`startCapture`/`updateConfig` throw otherwise).
+- Window-change captures are verified against the captured frame's app metadata; mismatches are dropped and retried (see `CaptureTriggerSchedulingTests`).
+- After each captured frame, `handleCapturedFrame` enriches metadata (`AppInfoProvider`, browser URL when allowed), deduplicates against `lastKeptFrame`, optionally keeps frames on cursor movement (`keepFramesOnMouseMovement`), and yields to `frameStream` (buffer limit 8).
+
+### Input event logging (`Input/`)
+
+Off by default (`CaptureConfig.inputEventLoggingEnabled`, independent of `captureOnMouseClick`). A second listen-only `CGEvent` tap (`InputEventMonitor`; `MouseClickMonitor` is untouched) feeds a pure `InputEventAggregator`, then a context lookup, then `InputPrivacyPolicy`, then `CaptureManager.onInputEvent` (App persists it, see `App/InputEventWriter.swift`).
+
+- **Privacy contract.** Only key *codes* and modifier flags are read; `keyboardEventUnicodeString` is never touched (`InputRawEventFactoryTests` proves a Unicode payload does not survive). Typing is only a count; shortcuts are only a spelled-out combo (`cmd+shift+t`). Opt/Shift-only key-downs are typing (they produce characters), not shortcuts. AX is read for role/subrole/title/description/identifier/geometry only, **never `AXValue`**; names are truncated to 80 chars.
+- **Fail-closed.** Dropped (and counted): secure text field focused, `IsSecureEventInputEnabled()`, excluded app, window-title pattern, private window. If a check cannot be completed (no Accessibility, private state unknown) the event is kept but tagged `privacyState != "ok"`; export skips those by default.
+- **Latency.** The tap callback stamps wall-clock time on the tap thread (same clock/truncation as `frame.createdAt`) and yields into a FIFO `AsyncStream`. The pump handles mouse-down immediately (`onMouseDown` -> forced `inputPre` capture + AX snapshot at mouse-down); slow AX work runs on a separate completion consumer and a dedicated serial queue with 0.2 s per-app messaging timeouts. Never set a timeout on the system-wide AX element (it is process-global).
+- **Frame links.** Capture does not know frame ids. `onInputPreCaptureOutcome` reports the stored forced frame's exact timestamp (`InputPreCaptureResult.keptFrameTimestampMs`); the App layer links `pre` (strict last frame <= mouse-down), `down` (forced frame, exact timestamp) and `post` lazily by timestamp (`InputEventQueries.resolveLinks`).
+- **Chromium/Electron** only build their AX tree after `AXManualAccessibility` is set; the provider sets it once per process for apps it hit-tests (same switch the URL extractor uses). This can raise those apps' CPU while logging is on.
+- Key names assume an ANSI layout (physical key positions), so some letter/punctuation names are wrong on other layouts.
+
+### 2. CGWindowList one-shot capture (`CGWindowListCapture`)
+
+Not a stream and not ScreenCaptureKit. Each `captureFrame(displayID:)` call:
+
+1. `computeExcludedWindowIDs`: walks `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` for the target display and decides, per window, whether to exclude/redact it:
+   - excluded app bundle IDs (`CaptureConfig.excludedAppBundleIDs`)
+   - private/incognito browser windows (`excludePrivateWindows`, `customPrivateWindowPatterns`; AXTitle markers via `PrivateWindowDetector`, browser private-mode AppleScript, and companion untitled windows of private-browser PIDs)
+   - window-title substring rules (`redactWindowTitlePatterns`)
+   - browser URL substring rules (`redactBrowserURLPatterns`; fast path on title, then URL lookup)
+   - capture-block states: `loginwindow` or screensaver window visible (`captureBlockReason`), and session-locked / screensaver / display-asleep from `ScreenLockStateMonitor`. When blocked the capture returns `nil` (a skipped tick, logged once as `[CapturePause]`).
+2. `captureWithFiltering`: no exclusions uses `CGDisplayCreateImage(displayID)`. With exclusions it first tries `CGImage(windowListFromArrayScreenBounds:)` over included layer-0 windows (only when nothing needs redaction); if that API fails it sets `arrayCaptureBroken` and permanently uses `captureWithMasking`. When redaction is needed (`forceMasking`) it takes the full-display image and replaces the **visible** (non-occluded) parts of redacted windows with a heavily blurred patch of the screen (blur radius 400, rounded mask with border). Note the `CaptureConfig` doc comments still say "black placeholder pixels"; the code blurs.
+3. Converts to BGRA `Data` (downscaling to `maxResolution`) and returns a `CapturedFrame` whose `FrameMetadata` carries app/window context and `redactionReason` (window name is withheld when a redaction applied).
+
+Redacted frames are **kept** (with blurred patches over the redacted regions), not dropped. Capture covers **one display per tick** (the active/current display chosen by `CaptureManager.displayIDForCapture`); there is no `captureAllDisplays` setting in `CaptureConfig`.
+
+### 3. Permissions
+
+`PermissionChecker.hasScreenRecordingPermission()` uses `CGPreflightScreenCaptureAccess()` (no prompt); `requestPermission()` calls `SCShareableContent` on the main actor to trigger the prompt. `PermissionMonitor.shared` (actor with a lock-protected cache) polls Screen Recording + Accessibility and exposes `safe*` AX wrappers (`safeGetFocusedWindow`, `safeGetWindowTitle`, ...) used by `DisplayMonitor`, `DisplaySwitchMonitor` and `AppInfoProvider`. `MouseClickMonitor` uses `CGPreflightListenEventAccess()` and a listen-only tap; `CaptureManager.retryMouseClickMonitoringIfNeeded()` retries after the user grants it.
+
+### 4. Frame deduplication (`FrameDeduplicator`)
+
+- `computeSimilarity`: samples a uniform ~10,000-point grid of both frames and counts pixels whose R, G and B each differ by < 13 (about 5%); similarity is matching/total. Different dimensions return 0.0.
+- `shouldKeepFrame(_:comparedTo:threshold:)`: keep when there is no reference, the size changed, or `similarity <= threshold`. Default threshold `CaptureConfig.defaultDeduplicationThreshold` = **0.9985**.
+- `CaptureManager.shouldKeepFrameForMouseMovement` can force-keep a frame when the pointer moved.
+- `computeHash` is a 64-sample channel-sum checksum (not dHash) and is not used for keep/drop decisions.
+- Dedup rate depends on screen activity; do not assume a fixed ~95%.
+
+### 5. Metadata
+
+- `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` prefers the topmost visible CGWindowList window on the capture display (so app/window context matches the captured pixels), then falls back to AX focused-window title.
+- `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript, Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
+
+### 6. Audio (dormant)
+
+`Capture/Audio/*` compiles as part of the `Capture` target and conforms to `AudioCaptureProtocol`, but `AudioCaptureManager` is **not constructed** anywhere: the audio lines in `App/ServiceContainer.swift` are commented out ("Release 2 only"). Nothing here runs in the shipping app. Do not enable it without the owner's explicit decision.
+
+## Excluded apps
+
+`CaptureConfig.excludedAppBundleIDs` defaults to an empty set; there is no built-in default exclusion list in code. Exclusion lists come from user settings.
 
 ## Error Handling
 
-Use errors from `Shared/Models/Errors.swift`:
+Use errors from `Shared/Models/Errors.swift` (`CaptureError.permissionDenied`, `.noDisplaysAvailable`, `.captureSessionFailed(underlying:)`). `CGWindowListCapture.captureFrame` returns `nil` rather than throwing for per-tick failures; `CaptureManager` reschedules the next interval capture.
 
-```swift
-throw CaptureError.permissionDenied
-throw CaptureError.noDisplaysAvailable
-throw CaptureError.captureSessionFailed(underlying: error.localizedDescription)
-```
+## Testing
 
-## Testing Strategy
-
-1. ✅ Permission checking (has/request)
-2. ✅ Frame capture with CGWindowListCreateImage
-3. ✅ Deduplication with similar/different images
-4. ✅ Hash computation consistency (same frame = same hash)
-5. ✅ App info extraction (mock NSWorkspace)
-6. ✅ Excluded apps filtering
-7. ✅ Private window detection
+Tests live in `Capture/Tests` and run with `swift test --filter CaptureTests`. Scheduler tests inject a fake `ScreenCaptureBackend`, display/click monitors, `now` clock and `CaptureSchedulingConfiguration`; keep new time-dependent logic injectable the same way. `AccessibilityInspectorTest.testShowAccessibilityDataDialog` is interactive-only and skips by default.
 
 ## Dependencies
 
-- **Output to**:
-  - STORAGE module (CapturedFrame for HEVC encoding)
-  - PROCESSING module (CapturedFrame for OCR extraction)
-- **Uses types**: `CapturedFrame`, `FrameMetadata`, `CaptureConfig`, `CaptureStatistics`
+- **Output to**: STORAGE and PROCESSING via the App layer (`CapturedFrame` from `frameStream`)
+- **Uses types**: `CapturedFrame`, `FrameMetadata`, `CaptureConfig`, `CaptureStatistics`, `DisplayInfo`, `ResourcePressureMonitor` (Shared)
 
 ## DO NOT
 
-- ❌ Modify files outside `Capture/` directory
-- ❌ Import from other module directories (only `Shared/`)
-- ❌ Handle video encoding (that's STORAGE's job)
-- ❌ Handle OCR or text extraction (that's PROCESSING's job)
-- ❌ Store frames to disk (that's STORAGE's job)
-- ❌ Implement audio capture (planned for future release)
+- Modify files outside `Capture/` directory
+- Import from other module directories (only `Shared/`)
+- Handle video encoding (STORAGE) or OCR/text extraction (PROCESSING)
+- Store frames to disk
+- Add a silent fail-open path around exclusion/redaction decisions without recording why
+- Wire up `Capture/Audio` without the owner's explicit decision
 
 ## Performance Targets
 
-- **Capture latency**: <50ms from trigger to frame available
-- **Deduplication**: <5ms per frame comparison
-- **Memory**: Don't hold more than 2-3 frames in memory
-- **CPU**: <10% during capture (mostly idle between 2-second intervals)
-- **Deduplication rate**: ~95% of frames filtered as duplicates
+- Capture-to-frame latency well under 100 ms on Apple Silicon
+- Deduplication comparison: a few ms per frame
+- Memory: at most a few full frames held (current frame, last kept frame, stream buffer of 8); see `MemoryLedger` tags in `CaptureManager` / `CGWindowListCapture`
+- CPU: mostly idle between captures
 
 ## Current Limitations
 
-- No audio capture (planned for future release)
-- CGWindowListCapture has no streaming API (polling only)
-- Limited private window detection (heuristic-based)
-- No multi-display support optimizations
+- CGWindowList has no streaming API; capture is one-shot per scheduled tick
+- One display per capture tick (follows the active display)
+- Private-window detection is heuristic (AX title markers + AppleScript private-mode probe)
+- Audio capture is dormant
 
 ## Getting Started
 
-1. Read `CGWindowListCapture.swift` - main capture implementation
-2. Read `FrameDeduplicator.swift` + `PerceptualHash.swift` - deduplication logic
-3. Read `AppInfoProvider.swift` - metadata extraction
-4. Read `CaptureManager.swift` - protocol conformance + pipeline
-
-The implementation is complete. Focus on understanding the existing code rather than rewriting.
+1. `CaptureManager.swift`: scheduler (`CaptureTrigger`, `enqueueCapture`, `executePendingCapture`, `scheduleNextIntervalCapture`)
+2. `ScreenCapture/CGWindowListCapture.swift`: `captureFrameInternal`, `computeExcludedWindowIDs`, `captureWithFiltering`, `captureWithMasking`
+3. `Deduplication/FrameDeduplicator.swift`
+4. `Metadata/AppInfoProvider.swift` and `Metadata/BrowserURLExtractor.swift`
+5. `Tests/CaptureTriggerSchedulingTests.swift` for the scheduler contract

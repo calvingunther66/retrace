@@ -3,6 +3,7 @@
 
 # Dependencies
 .build
+.build-*/
 node_modules/
 vendor/
 

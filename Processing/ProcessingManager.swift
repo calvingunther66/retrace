@@ -111,6 +111,12 @@ public actor ProcessingManager: ProcessingProtocol {
         from frame: CapturedFrame,
         instrumentation: ProcessingExtractRequestInstrumentation
     ) async throws -> OCRExtractionOutput {
+        // Vision rejects images of 2 pixels or less on a side. There is no text in one, so report
+        // none instead of failing: a failure was retried and requeued like a passing error.
+        guard frame.width > 2, frame.height > 2 else {
+            return OCRExtractionOutput(regions: [], mode: .fullFrame)
+        }
+
         // Ensure full-frame cache is initialized for region-based OCR
         if fullFrameCache == nil {
             fullFrameCache = FullFrameOCRCache()
@@ -198,6 +204,12 @@ public actor ProcessingManager: ProcessingProtocol {
                 mainRegions.append(region)
             }
         }
+
+        // Drop line-number gutter noise (code editors, terminals) from what gets indexed.
+        // Length-preserving on purpose: node text is SUBSTR(c0 || c1, textOffset, textLength)
+        // with offsets derived from these regions, so region count and lengths must not change.
+        mainRegions = GutterNoiseFilter.blankingGutterNoise(in: mainRegions)
+
         // Extract accessibility text (if enabled and permitted)
         var axResult: AccessibilityResult? = nil
         var axText: String? = nil
@@ -217,7 +229,10 @@ public actor ProcessingManager: ProcessingProtocol {
         let ocrText = mainRegions.map(\.text).joined(separator: " ")
         let chromeText = chromeRegions.map(\.text).joined(separator: " ")
 
-        // Merge OCR and accessibility text
+        // Merge OCR and accessibility text.
+        // NOTE: with accessibility enabled the merged text is not `regions` joined by " ", so
+        // node offsets (derived from regions in FrameProcessingQueue) no longer line up with
+        // c0. AX text is off by default; see local/docs/ax-text-ocr-routing-design.md.
         let fullText = merger.mergeText(ocrText: ocrText, accessibilityText: axText)
 
         // Merge accessibility metadata with existing metadata
