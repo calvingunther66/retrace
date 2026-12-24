@@ -34,6 +34,7 @@ Capture/
 │   └── PerceptualHash.swift       # dHash helper; currently UNREFERENCED anywhere in the repo
 ├── Metadata/
 │   ├── AppInfoProvider.swift      # Frontmost app/window context (CGWindowList first, AX title fallback)
+│   ├── BrowserWindowMatcher.swift # Pure title + frame matching of a CGWindowList window to an AX window (unique or ambiguous)
 │   └── BrowserURLExtractor.swift  # Browser URL via AX, with BrowserURLAppleScriptCoordinator
 │                                  #   (cache, in-flight join, timeout/denied/syntax cooldowns)
 ├── AppleScriptHelper/
@@ -51,7 +52,8 @@ Capture/
 │   └── SystemAudio/SystemAudioCapture.swift   # ScreenCaptureKit audio-only stream
 └── Tests/                         # CaptureTests target (path: Capture/Tests)
     ├── AccessibilityInspectorTest.swift          # Interactive-only (skips unless RUN_INTERACTIVE_ACCESSIBILITY_INSPECTOR=1) + browser recognizer check
-    ├── BrowserURLAppleScriptCoordinatorTests.swift # Cache/cooldown/in-flight-join behavior, browser recognition, AX URL normalization
+    ├── BrowserURLAppleScriptCoordinatorTests.swift # Cache/cooldown/in-flight-join behavior, active-tab window selection script, browser recognition, AX URL normalization
+    ├── BrowserWindowMatcherTests.swift           # Window-scoped URL lookup: background, same-titled, moving and unidentified windows
     ├── CaptureBlockDetectionTests.swift          # loginwindow / screensaver capture-block reasons
     ├── CaptureTriggerSchedulingTests.swift       # Scheduler priorities, settle delay, refractory, click/window-change races; MouseClickMonitorTests
     ├── DeduplicationTests.swift                  # FrameDeduplicator similarity/keep rules, mouse-movement keep rule
@@ -127,7 +129,7 @@ Not a stream and not ScreenCaptureKit. Each `captureFrame(displayID:)` call:
    - excluded app bundle IDs (`CaptureConfig.excludedAppBundleIDs`)
    - private/incognito browser windows (`excludePrivateWindows`, `customPrivateWindowPatterns`; AXTitle markers via `PrivateWindowDetector`, browser private-mode AppleScript, and companion untitled windows of private-browser PIDs)
    - window-title substring rules (`redactWindowTitlePatterns`)
-   - browser URL substring rules (`redactBrowserURLPatterns`; fast path on title, then URL lookup)
+   - browser URL substring rules (`redactBrowserURLPatterns`; fast path on title, then a lookup of *that window's* URL; if the window cannot be identified, every window it could be is tested, so it is redacted rather than missed)
    - capture-block states: `loginwindow` or screensaver window visible (`captureBlockReason`), and session-locked / screensaver / display-asleep from `ScreenLockStateMonitor`. When blocked the capture returns `nil` (a skipped tick, logged once as `[CapturePause]`).
 2. `captureWithFiltering`: no exclusions uses `CGDisplayCreateImage(displayID)`. With exclusions it first tries `CGImage(windowListFromArrayScreenBounds:)` over included layer-0 windows (only when nothing needs redaction); if that API fails it sets `arrayCaptureBroken` and permanently uses `captureWithMasking`. When redaction is needed (`forceMasking`) it takes the full-display image and replaces the **visible** (non-occluded) parts of redacted windows with a heavily blurred patch of the screen (blur radius 400, rounded mask with border). Note the `CaptureConfig` doc comments still say "black placeholder pixels"; the code blurs.
 3. Converts to BGRA `Data` (downscaling to `maxResolution`) and returns a `CapturedFrame` whose `FrameMetadata` carries app/window context and `redactionReason` (window name is withheld when a redaction applied).
@@ -149,7 +151,8 @@ Redacted frames are **kept** (with blurred patches over the redacted regions), n
 ### 5. Metadata
 
 - `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` prefers the topmost visible CGWindowList window on the capture display (so app/window context matches the captured pixels), then falls back to AX focused-window title.
-- `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript, Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
+- **URLs are window-scoped.** `BrowserURLExtractor` reads the window `BrowserWindowMatcher` identifies, not the focused one. `getURL` returns nil if the window is uncertain; `getRedactionCandidateURLs` returns all plausible URLs and is for redaction only, never attribution.
+- `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript (active tab of the window with the same title; Vivaldi and app shims use the same script as a fallback), Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
 
 ### 6. Audio (dormant)
 
