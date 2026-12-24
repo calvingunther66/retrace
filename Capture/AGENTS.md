@@ -153,6 +153,7 @@ Redacted frames are **kept** (with blurred patches over the redacted regions), n
 ### 5. Metadata
 
 - `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` describes the **foreground app**: its front eligible CGWindowList window on the capture display (`ForegroundWindowSelection`), then its AX focused window if that is on the display. A background process on top never supplies metadata. `CGWindowListCapture` applies the same rule to the frame's own app/window context.
+- `CaptureManager.enrichFrameMetadata` fills missing fields only from a lookup of the same app; if the user switched apps in between, they stay empty.
 - **URLs are window-scoped.** `BrowserURLExtractor` reads the window `BrowserWindowMatcher` identifies, not the focused one. `getURL` returns nil if the window is uncertain; `getRedactionCandidateURLs` returns all plausible URLs and is for redaction only, never attribution.
 - `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript (active tab of the window with the same title; Vivaldi and app shims use the same script as a fallback), Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
 
