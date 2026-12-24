@@ -254,8 +254,15 @@ public actor CGWindowListCapture {
     private let redactionBlurRadius: Double = 400
     private let redactionMaskCornerRadius: CGFloat = 12
     private let redactionBorderWidth: CGFloat = 2
-    private let redactionCIContext = CIContext()
+    private let redactionCIContext = CIContext(options: [.cacheIntermediates: false])
     private var lastDisplaySurfaceBytes: Int64 = 0
+    /// Shared colorspace, reused across BGRA conversions (one live CGImage per tick).
+    private static let sharedBGRColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let sharedBGRBitmapInfo = CGBitmapInfo(
+        rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
+            | CGBitmapInfo.byteOrder32Little.rawValue
+    )
+    private static let bgraMaxDimension = 2560
 
     // MARK: - Lifecycle
 
@@ -340,13 +347,18 @@ public actor CGWindowListCapture {
         }
         logCaptureResumeIfNeeded()
 
-        // Capture the frame using CGWindowList with filtering
-        guard let captureResult = captureWithFiltering(
-            displayID: displayID,
-            excludedWindowIDs: excludedIDs,
-            forceMasking: !exclusionResult.redactedWindowIDs.isEmpty
-        ) else {
-            traceCapture("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)")
+        // Capture the frame using CGWindowList with filtering. Per-tick pool
+        // drains the autoreleased CoreGraphics temporaries from the capture
+        // call itself; the returned CGImage is retained out of the pool.
+        let captureResult: FilteredCaptureResult? = autoreleasepool {
+            captureWithFiltering(
+                displayID: displayID,
+                excludedWindowIDs: excludedIDs,
+                forceMasking: !exclusionResult.redactedWindowIDs.isEmpty
+            )
+        }
+        guard let captureResult else {
+            Log.warning("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)", category: .capture)
             return nil
         }
         let cgImage = captureResult.image
@@ -378,15 +390,20 @@ public actor CGWindowListCapture {
             )
         }
 
-        // Convert CGImage to BGRA data format (matching ScreenCaptureKit output)
-        guard let frameData = convertCGImageToBGRAData(cgImage) else {
-            traceCapture("[CGWindowListCapture] Failed to convert CGImage to BGRA data for displayID=\(displayID)")
+        // Single live CGImage per tick: convert (downscaling before BGRA
+        // inside), then release the source immediately on scope exit.
+        let conversion: (data: Data, width: Int, height: Int)? = autoreleasepool {
+            convertCGImageToBGRADataWithSize(cgImage)
+        }
+        guard let conversion else {
+            Log.warning("[CGWindowListCapture] Failed to convert CGImage to BGRA data for displayID=\(displayID)", category: .capture)
             return nil
         }
+        let frameData = conversion.data
 
-        // Get display info and captured image dimensions
-        let width = cgImage.width
-        let height = cgImage.height
+        // Get display info and captured image dimensions (post-downscale size)
+        let width = conversion.width
+        let height = conversion.height
         let bytesPerRow = width * 4
 
         Log.verbose("[CGWindowListCapture] Frame captured: \(width)x\(height), excluded \(excludedIDs.count) windows", category: .capture)
@@ -824,20 +841,11 @@ public actor CGWindowListCapture {
     }
 
     private func firstMatchingPattern(in value: String, patterns: [String]) -> String? {
-        guard !value.isEmpty else { return nil }
-        for rawPattern in patterns {
-            let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard patternHasContent(pattern) else { continue }
-
-            if value.range(of: pattern, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
-                return pattern
-            }
-        }
-        return nil
+        ExclusionPatternMatcher.firstMatch(in: value, patterns: patterns)
     }
 
     private func patternHasContent(_ pattern: String) -> Bool {
-        pattern.contains(where: { !$0.isWhitespace })
+        ExclusionPatternMatcher.hasContent(pattern)
     }
 
     private func tracePrivateRedaction(_ : String) {}
@@ -1059,7 +1067,7 @@ public actor CGWindowListCapture {
         }
 
         // Array capture failed - run diagnostic ONCE to log which windows fail
-        traceCapture("[Filtering] Array capture failed on macOS, testing individual windows (one-time diagnostic)...")
+        Log.warning("[Filtering] Array capture failed on macOS, testing individual windows (one-time diagnostic)...", category: .capture)
         for windowID in includedWindowIDs {
             let singleArray: CFArray = [NSNumber(value: windowID)] as CFArray
             if CGImage(
@@ -1071,12 +1079,12 @@ public actor CGWindowListCapture {
                 let name = info?[kCGWindowName as String] as? String ?? ""
                 let safeName = name.isEmpty ? "(no name)" : "hash:\(abs(name.hashValue % 100000))"
                 let owner = info?[kCGWindowOwnerName as String] as? String ?? "(no owner)"
-                traceCapture("[Filtering] Window \(windowID) FAILS individually: '\(safeName)' from \(owner)")
+                Log.error("[Filtering] Window \(windowID) FAILS individually: '\(safeName)' from \(owner)", category: .capture)
             }
         }
 
         // Mark as broken so we skip directly to fallback on future captures
-        traceCapture("[Filtering] CGWindowListCreateImageFromArray is broken on this macOS version. Using masking fallback permanently.")
+        Log.warning("[Filtering] CGWindowListCreateImageFromArray is broken on this macOS version. Using masking fallback permanently.", category: .capture)
         arrayCaptureBroken = true
 
         // FALLBACK: Capture full screen and mask out excluded windows
@@ -1093,7 +1101,7 @@ public actor CGWindowListCapture {
     ) -> FilteredCaptureResult? {
         // Capture the full screen first
         guard let fullScreenImage = CGDisplayCreateImage(displayID) else {
-            traceCapture("[Masking] Failed to capture full screen")
+            Log.error("[Masking] Failed to capture full screen", category: .capture)
             return nil
         }
 
@@ -1203,7 +1211,7 @@ public actor CGWindowListCapture {
                 space: colorSpace,
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
-            traceCapture("[Masking] Failed to create graphics context")
+            Log.error("[Masking] Failed to create graphics context", category: .capture)
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
@@ -1212,7 +1220,7 @@ public actor CGWindowListCapture {
 
         let fullImageRect = CGRect(x: 0, y: 0, width: width, height: height)
         guard let blurredImage = makeBlurredRedactionImage(from: fullScreenImage) else {
-            traceCapture("[Masking] Failed to create blurred redaction image")
+            Log.error("[Masking] Failed to create blurred redaction image", category: .capture)
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
@@ -1263,7 +1271,7 @@ public actor CGWindowListCapture {
         context.restoreGState()
 
         guard let maskedImage = context.makeImage() else {
-            traceCapture("[Masking] Failed to create masked image")
+            Log.error("[Masking] Failed to create masked image", category: .capture)
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
@@ -1273,6 +1281,13 @@ public actor CGWindowListCapture {
     }
 
     private func makeBlurredRedactionImage(from image: CGImage) -> CGImage? {
+        // Single transient CIImage/CGImage pair released immediately on return.
+        autoreleasepool {
+            makeBlurredRedactionImageUnpooled(from: image)
+        }
+    }
+
+    private func makeBlurredRedactionImageUnpooled(from image: CGImage) -> CGImage? {
         let inputImage = CIImage(cgImage: image)
         guard let gaussianBlur = CIFilter(name: "CIGaussianBlur") else {
             return nil
@@ -1353,37 +1368,70 @@ public actor CGWindowListCapture {
     }
 
     /// Convert CGImage to BGRA Data format (matching ScreenCaptureKit's kCVPixelFormatType_32BGRA)
+    /// Uses the shared colorspace/bitmap-info; caller holds the single live
+    /// CGImage for this tick and it is released on return.
     private func convertCGImageToBGRAData(_ cgImage: CGImage) -> Data? {
-        let width = cgImage.width
-        let height = cgImage.height
+        convertCGImageToBGRADataWithSize(cgImage)?.data
+    }
+
+    private func convertCGImageToBGRADataWithSize(_ cgImage: CGImage) -> (data: Data, width: Int, height: Int)? {
+        // Compute the (possibly downscaled) target dimensions up front, then draw the
+        // original image directly into a single final Data-backed BGRA context sized
+        // to those dimensions. This avoids the previous two-context round trip
+        // (downscale into a throwaway context + makeImage(), then redraw into a
+        // second context just to copy bytes into Data) that oversized displays paid
+        // on every capture tick.
+        let longest = max(cgImage.width, cgImage.height)
+        let needsDownscale = longest > Self.bgraMaxDimension && longest > 0
+        let width: Int
+        let height: Int
+        if needsDownscale {
+            let scale = CGFloat(Self.bgraMaxDimension) / CGFloat(longest)
+            width = max(1, Int(CGFloat(cgImage.width) * scale))
+            height = max(1, Int(CGFloat(cgImage.height) * scale))
+        } else {
+            width = cgImage.width
+            height = cgImage.height
+        }
         let bytesPerRow = width * 4 // BGRA = 4 bytes per pixel
         let dataSize = bytesPerRow * height
+        guard dataSize > 0 else { return nil }
 
-        // Allocate buffer
+        // A fresh allocation per tick: holding a reused scratch buffer as a
+        // stored property would force a copy-on-write on every mutation below
+        // (the property still holds a reference), so it costs an allocation
+        // anyway while also pinning a permanent buffer on the actor. A single
+        // local allocation is both simpler and cheaper.
         var pixelData = Data(count: dataSize)
 
         // Create bitmap context and draw within the same closure to ensure pointer validity
-        let success = pixelData.withUnsafeMutableBytes { rawBufferPointer -> Bool in
-            guard let baseAddress = rawBufferPointer.baseAddress else { return false }
+        let success: Bool = autoreleasepool {
+            pixelData.withUnsafeMutableBytes { rawBufferPointer -> Bool in
+                guard let baseAddress = rawBufferPointer.baseAddress else { return false }
 
-            guard let context = CGContext(
-                data: baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-            ) else {
-                return false
+                guard let context = CGContext(
+                    data: baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: Self.sharedBGRColorSpace,
+                    bitmapInfo: Self.sharedBGRBitmapInfo.rawValue
+                ) else {
+                    return false
+                }
+
+                if needsDownscale {
+                    context.interpolationQuality = .medium
+                }
+
+                // Draw the image into the context (converts to BGRA, downscaling if needed)
+                context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
             }
-
-            // Draw the image into the context (converts to BGRA)
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
         }
-
-        return success ? pixelData : nil
+        guard success else { return nil }
+        return (pixelData, width, height)
     }
 
     private static func estimatedImageSurfaceBytes(width: Int, height: Int, copies: Int64 = 1) -> Int64 {

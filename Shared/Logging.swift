@@ -357,8 +357,9 @@ public enum Log {
         print(formattedLog)
 
         if !consoleOnly {
-            // Also write to log file for persistence across crashes
-            LogFile.shared.append(formattedLog)
+            // Also write to log file for persistence across crashes. Errors wait for the write
+            // because the process may be about to die.
+            LogFile.shared.append(formattedLog, durably: level.contains("ERROR") || level.contains("CRITICAL"))
         }
     }
 
@@ -449,53 +450,69 @@ private final class LatencyRecorder: @unchecked Sendable {
 
 /// Writes logs to a file for persistence and fast retrieval
 /// Used for feedback diagnostics (avoids slow OSLogStore)
-private final class LogFile: @unchecked Sendable {
-    static let shared = LogFile()
+///
+/// Writes run on a private serial queue so a slow disk (or a large read) never stalls the caller,
+/// which is often the main thread. Order is preserved. `durably: true` waits for the write, for
+/// messages that must survive the process dying right after.
+final class LogFile: @unchecked Sendable {
+    static let shared: LogFile = {
+        let file = LogFile(
+            fileURL: URL(fileURLWithPath: NSHomeDirectory() + "/Library/Logs/Retrace/retrace.log")
+        )
+        atexit { LogFile.shared.flush() }
+        return file
+    }()
 
     private let fileURL: URL
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "io.retrace.log-file", qos: .utility)
+    /// Confined to `queue`.
     private var fileHandle: FileHandle?
-    private let maxFileSize: Int64 = 50 * 1024 * 1024  // 50MB max, then rotate
+    private let maxFileSize: UInt64
+    private let tailChunkSize: Int
 
-    private init() {
-        let logDir = NSHomeDirectory() + "/Library/Logs/Retrace"
-        self.fileURL = URL(fileURLWithPath: logDir + "/retrace.log")
+    init(fileURL: URL, maxFileSize: UInt64 = 50 * 1024 * 1024, tailChunkSize: Int = 64 * 1024) {
+        self.fileURL = fileURL
+        self.maxFileSize = maxFileSize
+        self.tailChunkSize = max(1, tailChunkSize)
 
         // Create directory if needed
         try? FileManager.default.createDirectory(
-            atPath: logDir,
+            at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true,
             attributes: nil
         )
+    }
 
-        // Open file handle for appending
+    func append(_ entry: String, durably: Bool = false) {
+        let write = { [self] in writeOnQueue(entry) }
+        if durably {
+            queue.sync(execute: write)
+        } else {
+            queue.async(execute: write)
+        }
+    }
+
+    /// Blocks until everything appended so far is written.
+    func flush() {
+        queue.sync {}
+    }
+
+    private func writeOnQueue(_ entry: String) {
+        if let handle = fileHandle, (try? handle.offset()) ?? 0 > maxFileSize {
+            rotateLog()
+        }
+        if fileHandle == nil {
+            openHandle()
+        }
+        try? fileHandle?.write(contentsOf: Data((entry + "\n").utf8))
+    }
+
+    private func openHandle() {
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil)
         }
         fileHandle = try? FileHandle(forWritingTo: fileURL)
-        fileHandle?.seekToEndOfFile()
-    }
-
-    func append(_ entry: String) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard let data = (entry + "\n").data(using: .utf8) else { return }
-
-        // Check if we need to rotate
-        if let handle = fileHandle {
-            let currentSize = handle.offsetInFile
-            if currentSize > maxFileSize {
-                rotateLog()
-            }
-        }
-
-        // Write to file
-        if fileHandle == nil {
-            fileHandle = try? FileHandle(forWritingTo: fileURL)
-            fileHandle?.seekToEndOfFile()
-        }
-        try? fileHandle?.write(contentsOf: data)
+        _ = try? fileHandle?.seekToEnd()
     }
 
     private func rotateLog() {
@@ -507,27 +524,43 @@ private final class LogFile: @unchecked Sendable {
         let oldURL = fileURL.deletingPathExtension().appendingPathExtension("old.log")
         try? FileManager.default.removeItem(at: oldURL)
         try? FileManager.default.moveItem(at: fileURL, to: oldURL)
-
-        // Create new log file
-        FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil)
-        fileHandle = try? FileHandle(forWritingTo: fileURL)
     }
 
+    /// The last `count` non-empty lines, reading backwards from the end of the file rather than
+    /// loading all of it (the log grows to 50 MB).
     func readLastLines(count: Int) -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
+        guard count > 0 else { return [] }
+        // Queued writes land before the read.
+        return queue.sync { tail(count: count) }
+    }
 
-        // Flush any pending writes
-        try? fileHandle?.synchronize()
+    private func tail(count: Int) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return [] }
+        defer { try? handle.close() }
+        guard var offset = try? handle.seekToEnd(), offset > 0 else { return [] }
 
-        guard let data = try? Data(contentsOf: fileURL),
-              let content = String(data: data, encoding: .utf8) else {
-            return []
+        var chunks: [Data] = []
+        var newlines = 0
+        // One newline beyond `count` proves the oldest wanted line is complete.
+        while offset > 0, newlines <= count {
+            let length = min(UInt64(tailChunkSize), offset)
+            offset -= length
+            guard (try? handle.seek(toOffset: offset)) != nil,
+                  let chunk = try? handle.read(upToCount: Int(length)) else { break }
+            newlines += chunk.reduce(0) { $1 == UInt8(ascii: "\n") ? $0 + 1 : $0 }
+            chunks.append(chunk)
         }
 
-        let lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
-        let startIndex = max(0, lines.count - count)
-        return Array(lines[startIndex...])
+        var data = Data()
+        for chunk in chunks.reversed() {
+            data.append(chunk)
+        }
+        var lines = data.split(separator: UInt8(ascii: "\n"))
+        // Unless the start of the file was reached, the first piece is a partial line.
+        if offset > 0, !lines.isEmpty {
+            lines.removeFirst()
+        }
+        return lines.suffix(count).map { String(decoding: $0, as: UTF8.self) }
     }
 }
 
@@ -1502,9 +1535,9 @@ public final class MainThreadWatchdog: @unchecked Sendable {
         lock.unlock()
 
         if elapsed > criticalThreshold {
-            Log.critical("[Watchdog] Main thread BLOCKED for \(String(format: "%.1f", elapsed))s! UI may be frozen. (count=\(currentCount))", category: .ui)
+            Log.critical("[Watchdog] Main thread BLOCKED for \(String(format: "%.1f", elapsed))s! UI may be frozen. (count=\(currentCount) activity=\(LaunchTrace.currentActivity))", category: .ui)
         } else if elapsed > warningThreshold {
-            Log.warning("[Watchdog] Main thread delayed \(String(format: "%.1f", elapsed * 1000))ms (count=\(currentCount))", category: .ui)
+            Log.warning("[Watchdog] Main thread delayed \(String(format: "%.1f", elapsed * 1000))ms (count=\(currentCount) activity=\(LaunchTrace.currentActivity))", category: .ui)
         }
 
         guard elapsed >= autoQuitThreshold else { return }

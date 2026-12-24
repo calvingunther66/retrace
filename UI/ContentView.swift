@@ -31,6 +31,7 @@ public struct ContentView: View {
     // MARK: - Body
 
     public var body: some View {
+        let _ = UIDiagnostics.render("ContentView.body")
         ZStack {
             if let showOnboarding = showOnboarding {
                 if showOnboarding {
@@ -62,7 +63,7 @@ public struct ContentView: View {
                 }
             } else {
                 // Loading state - show nothing or a loading indicator
-                Color.retraceBackground
+                Color.retracePage
                     .ignoresSafeArea()
             }
         }
@@ -215,6 +216,9 @@ public struct ContentView: View {
                 source: "ContentView.onOpenURL"
             )
 
+        case .ask(let question):
+            TimelineWindowController.shared.showAsk(question: question, source: "ContentView.onOpenURL")
+
         case .timeline(let timestamp):
             // Open fullscreen timeline at specific timestamp
             if let timestamp = timestamp {
@@ -254,7 +258,6 @@ struct ContentView_Previews: PreviewProvider {
         let coordinator = AppCoordinator()
 
         ContentView(coordinator: coordinator)
-            .preferredColorScheme(.dark)
     }
 }
 #endif

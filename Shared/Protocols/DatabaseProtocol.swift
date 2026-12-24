@@ -25,6 +25,10 @@ public protocol DatabaseProtocol: Actor {
     /// Get a frame by ID
     func getFrame(id: FrameID) async throws -> FrameReference?
 
+    /// Get many frames by ID in as few queries as possible. IDs that don't exist are
+    /// simply absent from the result. Prefer this over looping `getFrame(id:)`.
+    func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference]
+
     /// Get frames in a time range
     func getFrames(from startDate: Date, to endDate: Date, limit: Int) async throws -> [FrameReference]
 
@@ -80,6 +84,9 @@ public protocol DatabaseProtocol: Actor {
     ///     0=pending, 1=processing, 2=completed, 3=failed, 4=not yet readable,
     ///     5=rewrite pending, 6=rewrite processing, 7=rewrite completed, 8=rewrite failed
     func updateFrameProcessingStatus(frameID: Int64, status: Int) async throws
+
+    /// Get a frame joined with its owning video segment's metadata
+    func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo?
 
     // MARK: - Video Segment Operations (Video Files)
 
@@ -232,10 +239,227 @@ public protocol DatabaseProtocol: Actor {
     /// Delete FTS content for a frame
     func deleteFTSContent(frameId: Int64) async throws
 
+    /// Get a frame's OCR text content (main text, chrome text, window title) by frame ID
+    func getOCRTextForFrame(frameID: Int64) async throws -> (mainText: String, chromeText: String?, title: String?)?
+
     // MARK: - Statistics
 
     /// Get database statistics
     func getStatistics() async throws -> DatabaseStatistics
+
+    // MARK: - Cognitive Memory System Operations (Episodes, Entities, Vectors)
+
+    /// Insert a new cognitive episode and return its auto-generated ID
+    func insertCognitiveEpisode(_ episode: CognitiveEpisode) async throws -> Int64
+
+    /// Update an existing cognitive episode's mutable fields
+    func updateCognitiveEpisode(
+        episodeId: Int64,
+        endTime: Date,
+        title: String?,
+        summary: String?,
+        primaryAppBundleID: String?,
+        keyframeIDs: [Int64]
+    ) async throws
+
+    /// Get a cognitive episode by ID
+    func getCognitiveEpisode(id: Int64) async throws -> CognitiveEpisode?
+
+    /// Get the most recently created cognitive episode (for resuming clustering on restart)
+    func getLatestCognitiveEpisode() async throws -> CognitiveEpisode?
+
+    /// Get the cognitive episode a given frame belongs to, if any
+    func getCognitiveEpisodeForFrame(frameId: Int64) async throws -> CognitiveEpisode?
+
+    /// Get cognitive episodes overlapping a time range
+    func getCognitiveEpisodes(from startDate: Date, to endDate: Date, limit: Int) async throws -> [CognitiveEpisode]
+
+    /// Link a frame to a cognitive episode, recording its salience score and keyframe status
+    func linkFrameToEpisode(episodeId: Int64, frameId: Int64, salienceScore: Double, isKeyframe: Bool) async throws
+
+    /// Get the keyframe IDs recorded for a cognitive episode
+    func getKeyframesForEpisode(episodeId: Int64) async throws -> [Int64]
+
+    /// Insert or update a memory entity (file/URL/ticket/person/etc.) keyed by its normalized value
+    func upsertMemoryEntity(
+        entityType: String,
+        normalizedValue: String,
+        displayName: String,
+        timestamp: Date
+    ) async throws -> Int64
+
+    /// Find a memory entity by its exact normalized value
+    func findMemoryEntity(normalizedValue: String) async throws -> MemoryEntity?
+
+    /// Find memory entities, optionally filtered by type and/or normalized-value prefix
+    func findMemoryEntities(type: String?, prefix: String?, limit: Int) async throws -> [MemoryEntity]
+
+    /// Record that an entity was mentioned in a given frame
+    func recordEntityMention(entityId: Int64, frameId: Int64, confidence: Double) async throws
+
+    /// Get all memory entities mentioned in a given frame
+    func getEntitiesForFrame(frameId: Int64) async throws -> [MemoryEntity]
+
+    /// Get frame IDs that mention a given entity
+    func getFramesForEntity(entityId: Int64, limit: Int) async throws -> [Int64]
+
+    /// Record a co-occurrence edge between two entities seen together in the same frame
+    func recordEntityCoOccurrence(sourceEntityId: Int64, targetEntityId: Int64, timestamp: Date) async throws
+
+    /// Record mentions and co-occurrences for entities found in a single frame in a single batched operation
+    func recordFrameEntities(
+        frameId: Int64,
+        timestamp: Date,
+        entities: [(entityType: String, normalizedValue: String, displayName: String)]
+    ) async throws -> [MemoryEntity]
+
+    /// Get entities most strongly associated (by co-occurrence weight) with a given entity
+    func getAssociatedEntities(sourceEntityId: Int64, limit: Int) async throws -> [(entity: MemoryEntity, weight: Double)]
+
+    /// Record where a frame's dense vector lives in the on-disk vector buffer
+    func recordKeyframeVectorMetadata(
+        frameId: Int64,
+        vectorOffset: Int,
+        dimensions: Int,
+        modelName: String,
+        createdAt: Date
+    ) async throws
+
+    /// Get metadata (frame ID, buffer offset, dimensions) for every stored keyframe vector
+    func getAllKeyframeVectorMetadata() async throws -> [(frameId: Int64, offset: Int, dimensions: Int)]
+}
+
+// MARK: - Default (Unimplemented) Cognitive Memory Operations
+//
+// These defaults exist purely so pre-existing `DatabaseProtocol` conformers written before the
+// Cognitive Memory System (e.g. test doubles that only need frame/segment/FTS behavior) don't
+// have to grow ~20 unrelated stub methods just to keep compiling. `DatabaseManager` overrides
+// every one of these with a real implementation; a conformer that actually needs CMS behavior
+// should do the same rather than rely on these defaults.
+extension DatabaseProtocol {
+    /// Fallback for conformers without a native batch query; `DatabaseManager` overrides this
+    /// with a single `IN (...)` query per chunk.
+    public func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference] {
+        var result: [FrameID: FrameReference] = [:]
+        for id in ids where result[id] == nil {
+            if let frame = try await getFrame(id: id) { result[id] = frame }
+        }
+        return result
+    }
+
+    public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? { nil }
+
+    public func getOCRTextForFrame(frameID: Int64) async throws -> (mainText: String, chromeText: String?, title: String?)? { nil }
+
+    public func insertCognitiveEpisode(_ episode: CognitiveEpisode) async throws -> Int64 {
+        throw DatabaseError.queryExecutionFailed("insertCognitiveEpisode not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func updateCognitiveEpisode(
+        episodeId: Int64,
+        endTime: Date,
+        title: String?,
+        summary: String?,
+        primaryAppBundleID: String?,
+        keyframeIDs: [Int64]
+    ) async throws {
+        throw DatabaseError.queryExecutionFailed("updateCognitiveEpisode not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func getCognitiveEpisode(id: Int64) async throws -> CognitiveEpisode? { nil }
+
+    public func getLatestCognitiveEpisode() async throws -> CognitiveEpisode? { nil }
+
+    public func getCognitiveEpisodeForFrame(frameId: Int64) async throws -> CognitiveEpisode? { nil }
+
+    public func getCognitiveEpisodes(from startDate: Date, to endDate: Date, limit: Int) async throws -> [CognitiveEpisode] { [] }
+
+    public func linkFrameToEpisode(episodeId: Int64, frameId: Int64, salienceScore: Double, isKeyframe: Bool) async throws {
+        throw DatabaseError.queryExecutionFailed("linkFrameToEpisode not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func getKeyframesForEpisode(episodeId: Int64) async throws -> [Int64] { [] }
+
+    public func upsertMemoryEntity(
+        entityType: String,
+        normalizedValue: String,
+        displayName: String,
+        timestamp: Date
+    ) async throws -> Int64 {
+        throw DatabaseError.queryExecutionFailed("upsertMemoryEntity not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func findMemoryEntity(normalizedValue: String) async throws -> MemoryEntity? { nil }
+
+    public func findMemoryEntities(type: String?, prefix: String?, limit: Int) async throws -> [MemoryEntity] { [] }
+
+    public func recordEntityMention(entityId: Int64, frameId: Int64, confidence: Double) async throws {
+        throw DatabaseError.queryExecutionFailed("recordEntityMention not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func getEntitiesForFrame(frameId: Int64) async throws -> [MemoryEntity] { [] }
+
+    public func getFramesForEntity(entityId: Int64, limit: Int) async throws -> [Int64] { [] }
+
+    public func recordEntityCoOccurrence(sourceEntityId: Int64, targetEntityId: Int64, timestamp: Date) async throws {
+        throw DatabaseError.queryExecutionFailed("recordEntityCoOccurrence not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func recordFrameEntities(
+        frameId: Int64,
+        timestamp: Date,
+        entities: [(entityType: String, normalizedValue: String, displayName: String)]
+    ) async throws -> [MemoryEntity] {
+        var harvested: [MemoryEntity] = []
+        var discoveredIDs: [Int64] = []
+        for ent in entities {
+            let entId = try await upsertMemoryEntity(
+                entityType: ent.entityType,
+                normalizedValue: ent.normalizedValue,
+                displayName: ent.displayName,
+                timestamp: timestamp
+            )
+            discoveredIDs.append(entId)
+            harvested.append(MemoryEntity(
+                id: entId,
+                entityType: MemoryEntityType(rawValue: ent.entityType) ?? .topic,
+                normalizedValue: ent.normalizedValue,
+                displayName: ent.displayName,
+                firstSeenAt: timestamp,
+                lastSeenAt: timestamp
+            ))
+        }
+        let uniqueIDs = Array(Set(discoveredIDs))
+        for entId in uniqueIDs {
+            try await recordEntityMention(entityId: entId, frameId: frameId, confidence: 1.0)
+        }
+        if uniqueIDs.count >= 2 {
+            for i in 0..<uniqueIDs.count {
+                for j in (i + 1)..<uniqueIDs.count {
+                    try await recordEntityCoOccurrence(
+                        sourceEntityId: uniqueIDs[i],
+                        targetEntityId: uniqueIDs[j],
+                        timestamp: timestamp
+                    )
+                }
+            }
+        }
+        return harvested
+    }
+
+    public func getAssociatedEntities(sourceEntityId: Int64, limit: Int) async throws -> [(entity: MemoryEntity, weight: Double)] { [] }
+
+    public func recordKeyframeVectorMetadata(
+        frameId: Int64,
+        vectorOffset: Int,
+        dimensions: Int,
+        modelName: String,
+        createdAt: Date
+    ) async throws {
+        throw DatabaseError.queryExecutionFailed("recordKeyframeVectorMetadata not implemented by this DatabaseProtocol conformer")
+    }
+
+    public func getAllKeyframeVectorMetadata() async throws -> [(frameId: Int64, offset: Int, dimensions: Int)] { [] }
 }
 
 // MARK: - FTS Protocol
@@ -266,11 +490,19 @@ public protocol FTSProtocol: Actor {
         offset: Int
     ) async throws -> [FTSMatch]
 
+    /// Number of indexed OCR documents matching `query` (FTS only, no joins) — used to find words so common
+    /// (e.g. "window" in every macOS menu bar) that they carry no search signal. Nil if unsupported.
+    func documentFrequency(query: String) async throws -> Int?
+
     /// Rebuild the FTS index (maintenance operation)
     func rebuildIndex() async throws
 
     /// Optimize the FTS index
     func optimizeIndex() async throws
+}
+
+extension FTSProtocol {
+    public func documentFrequency(query: String) async throws -> Int? { nil }
 }
 
 // MARK: - Supporting Types

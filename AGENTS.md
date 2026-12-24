@@ -4,7 +4,7 @@
 
 Retrace is a local-first screen recording and search application for macOS, inspired by Rewind AI. It captures screens, extracts text via OCR, and makes everything searchable—all locally on-device.
 
-**Status**: Core screen capture (CGWindowListCapture), OCR (Vision), full-text search (FTS5), HEVC encoding, and Rewind import are working. Audio transcription and vector search are planned for future releases.
+**Status**: Core screen capture (CGWindowListCapture), OCR (Vision), full-text search (FTS5), dense vector/semantic search and the Cognitive Memory System (`Search/VectorSearch/`, `Search/EntityMesh/`, `Search/Episodic/`, `Search/Reasoning/`), HEVC encoding, and Rewind import are working. Audio transcription is planned for a future release.
 
 ---
 
@@ -56,6 +56,13 @@ sign with a stable local identity so permission grants persist:
 # Release build, packages a .app, installs to /Applications
 ./build_and_sign.sh
 ```
+
+> **The installed app is stale until you rebuild it.** The Retrace in
+> `/Applications` is whatever `./build_and_sign.sh` last installed. `swift build`
+> and `swift test` do **not** update it. Before any live testing of your changes
+> in the real app (computer-use, manual smoke checks, screenshots of the running
+> app), run `./build_and_sign.sh` first. See
+> [Critical Rule 9](#9-rebuild-the-installed-app-before-live-testing).
 
 Why this exists, full setup/renewal/troubleshooting steps, and the rule for
 future changes to the signing logic: see
@@ -189,11 +196,17 @@ retrace/
 ├── CONTRIBUTING.md              # Contribution guidelines
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
-│   ├── release.sh               # End-to-end release automation
 │   ├── create-release.sh        # Release build + packaging helper
+│   ├── summarize_launch_traces.py # Summarize launch trace JSON (slowest phases, stalls, post-boot machine state)
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
+│   ├── analyze_ui_trace.py      # Summarises ~/Library/Logs/Retrace/ui-trace.jsonl (hitches, hot frames, storms, MARKs)
 │   ├── validate_sleep_wake_stability.sh # Sleep/wake soak validation workflow
 │   └── validate_darkwake_watchdog.sh # Automated darkwake watchdog regression validation
+│
+├── Sources/                     # Standalone executables
+│   ├── RetraceCLI/              # retrace-cli: AI search/indexing harness (search, ask-plan, ask-local, memory, ai-context, bench, index-bench, rebuild-vectors, vector-status, ask) + export (privacy-filtered input events + frames) and frame-image; snapshot-DB only
+│   ├── QueryRewindApps/
+│   └── TestMostRecentFrame/
 │
 ├── Shared/                      # CRITICAL: Shared types and protocols
 │   ├── Logging.swift            # Central log utility (Log.debug/info/warning/error)
@@ -201,6 +214,7 @@ retrace/
 │   ├── BGRAImageUtilities.swift # Shared BGRA conversion + patch extraction helpers
 │   ├── MasterKeyManager.swift   # Keychain-backed master key creation + recovery phrase export
 │   ├── OpenRouterCredentialsManager.swift # Keychain-backed OpenRouter API key management
+│   ├── LaunchTrace.swift        # Launch-phase timeline, boot context, machine snapshots, launch stall monitor -> ~/Library/Logs/Retrace/launch/*.json
 │   ├── ResourcePressureMonitor.swift # Reactive system memory, thermal, and footprint resource guard
 │   ├── ReversibleOCRScrambler.swift # Deterministic reversible OCR patch scrambling + text protection
 │   ├── Models/                  # Data types used across modules
@@ -215,13 +229,18 @@ retrace/
 │   │   ├── FilterCriteria.swift # Timeline/search filter criteria
 │   │   ├── Source.swift         # Data source enum (native, rewind, etc.)
 │   │   ├── Tag.swift            # Tag model types
+│   │   ├── InputEvent.swift     # Input event logging models (InputEvent, InputEventKind, InputAXTarget, InputDisplayGeometry, link summary)
 │   │   └── Comment.swift        # Segment comment and attachment models
 │   └── Protocols/               # Module interfaces
 │       ├── DatabaseProtocol.swift
 │       ├── StorageProtocol.swift
 │       ├── CaptureProtocol.swift
+│       ├── AudioCaptureProtocol.swift
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
+│       ├── VectorSearchProtocol.swift # Legacy EmbeddingProtocol/VectorStoreProtocol (pre-CMS, unused)
+│       ├── CognitiveMemoryProtocols.swift # CMS: entity mesh, episodic sessionizer, vector engine, reasoner
+│       ├── TranscriptionProtocol.swift
 │       └── MigrationProtocol.swift
 │
 ├── Database/                    # SQLite + FTS5 storage
@@ -232,27 +251,35 @@ retrace/
 │   ├── FTSManager.swift         # Full-text search management
 │   ├── IDMappingService.swift   # ID mapping between sources
 │   ├── Schema.swift             # Current schema definition
-│   ├── Migrations/              # Schema migration scripts
-│   ├── Queries/                 # Query implementations
+│   ├── Migrations/              # Schema migration scripts (incl. V21_CognitiveMemorySystem.swift)
+│   ├── Queries/                 # Query implementations (incl. CognitiveMemoryQueries.swift, InputEventQueries.swift)
 │   └── Tests/
 │
-├── Storage/                     # File I/O, HEVC encoding
+├── Storage/                     # File I/O, HEVC encoding (no file-level encryption; segments live at chunks/YYYYMM/DD/<id>)
 │   ├── AGENTS.md
 │   ├── StorageManager.swift
 │   ├── ImageExtractor.swift     # Extract frames from video files
-│   ├── IncrementalSegmentWriter.swift
-│   ├── SegmentWriterImpl.swift
-│   ├── FileManager/             # File system utilities
+│   ├── FrameImageEncoder.swift  # Max-side downscale + JPEG/PNG encode of a decoded frame (CoreGraphics/ImageIO, off-main safe)
+│   ├── ImageExtractor.swift.bak # Stray tracked backup file (remove)
+│   ├── IncrementalSegmentWriter.swift # Production segment writer (WAL + HEVC encoder)
+│   ├── SegmentWriterImpl.swift  # Simpler writer; currently unreferenced
+│   ├── GeneratorCachePolicy.swift # Idle/LRU eviction for AVAssetImageGenerator caches
+│   ├── StorageModuleError.swift # Storage-local error cases
+│   ├── Audio/                   # AudioSegmentWriter (dormant, audio not wired in)
+│   ├── FileManager/             # DirectoryManager (chunks layout), StorageHealthMonitor
 │   ├── VideoEncoder/            # HEVC video encoding
 │   ├── WAL/                     # Write-Ahead Log (WALManager, RecoveryManager)
 │   └── Tests/
 │
-├── Capture/                     # CGWindowListCapture integration
+├── Capture/                     # CGWindowList one-shot capture + priority scheduler (no ScreenCaptureKit stream)
 │   ├── AGENTS.md
-│   ├── CaptureManager.swift
-│   ├── ScreenCapture/           # Screen capture implementation
-│   ├── Deduplication/           # Perceptual hash deduplication
+│   ├── CaptureManager.swift     # Priority scheduler (interval p1 / window change p2 / click p3), dedup pipeline
+│   ├── ScreenCapture/           # CGWindowListCapture, Display/DisplaySwitch/MouseClick/Permission/ScreenLock monitors, PrivateWindowDetector, ExclusionPatternMatcher
+│   ├── Input/                   # Input event logging: aggregator, listen-only tap monitor, AX/display context provider, fail-closed privacy policy (off by default)
+│   ├── Audio/                   # Audio capture (dormant: built but not wired into ServiceContainer)
+│   ├── Deduplication/           # Sampled-pixel FrameDeduplicator (PerceptualHash.swift dHash is unreferenced)
 │   ├── Metadata/                # AppInfoProvider, BrowserURLExtractor
+│   ├── AppleScriptHelper/       # Bundled non-interactive helper executable for AppleScript-based browser URL extraction
 │   └── Tests/
 │
 ├── Processing/                  # OCR and text extraction
@@ -260,18 +287,33 @@ retrace/
 │   ├── ProcessingManager.swift
 │   ├── FrameProcessingQueue.swift # Async frame processing queue
 │   ├── URLExtractor.swift       # URL extraction from OCR text
+│   ├── SemanticIndexer.swift    # OpenRouter-backed CMS semantic indexing actor
+│   ├── SemanticBatchController.swift # Pure batch-size controller (5→8→12, permanent N=5 control arm, size-signal hard stops, yield stop-loss) + SemanticOutcomePolicy + SemanticQuotaTime
+│   ├── SemanticFrameGrouper.swift # Pure near-duplicate grouping (one representative per unchanged screen; description is copied to its run) + SemanticFailureBackoff (spaces retries during provider outages)
 │   ├── OCR/                     # Vision framework OCR
 │   ├── Accessibility/           # Accessibility API integration
 │   ├── TextMerger/              # Text merging utilities
 │   └── Tests/
 │
-├── Search/                      # Full-text search
+├── Search/                      # Full-text search + Cognitive Memory System (CMS)
 │   ├── AGENTS.md
 │   ├── SearchManager.swift
 │   ├── IngestionManager.swift   # Search index ingestion
 │   ├── QueryParser/             # Query parsing (app:, date:, -exclude)
 │   ├── Ranking/                 # Result ranking implementation
-│   ├── VectorSearchTODO/        # Planned for Release 2 (excluded from build)
+│   ├── VectorSearch/            # AcceleratedVectorEngine: Accelerate BLAS + NaturalLanguage embeddings
+│   ├── EntityMesh/              # EntityMeshManager: knowledge graph over extracted entities
+│   ├── Episodic/                # CognitiveSessionizer: episodic clustering of frames
+│   ├── Reasoning/               # CognitiveReasoner: multi-hop reasoning over mesh + episodes
+│   ├── AIQuery/                 # Ask AI engine: AIScreenAgent + AIAgentTools (tool-use: isolate app → search words; preferred cloud path) with fallback AIQueryPlanner → AIEvidenceRetriever (+AISearchMemory learned hints, AIQueryRefiner model-assisted refinement) → passage-level evidence
+│   ├── OnDevice/                # OnDeviceLanguageModel: Apple FoundationModels provider for Ask AI answers + query refinement (fallback when the cloud model is unavailable)
+│   ├── OpenRouter/              # OpenRouter-backed semantic indexing pipeline (OpenRouterClient, DescriptionSalvageParser: tolerant per-entry parser for truncated/odd vision replies)
+│   └── Tests/
+│
+├── Export/                      # Privacy-filtered input-event + frame export (used by retrace-cli only)
+│   ├── AGENTS.md
+│   ├── ExportDenyList.swift     # retrace_mcp.toml [privacy] parser + matching
+│   ├── InputEventExporter.swift # Gates, decodes/downscales frames, writes events.jsonl/frames/manifest.json
 │   └── Tests/
 │
 ├── Migration/                   # Import from other apps
@@ -283,6 +325,7 @@ retrace/
 │   ├── AppCoordinator.swift     # Central coordinator (orchestrates all modules)
 │   ├── DataAdapter.swift        # Data layer adapter (DB queries, transformations)
 │   ├── FeedbackRecentMetricSupport.swift # Shared feedback-export metric models and sanitization helpers
+│   ├── InputEventWriter.swift   # Buffers/batch-inserts input events, correlates the forced mouse-down frame, runs the lazy frame-link resolver, aggregated metrics
 │   ├── ServiceContainer.swift   # Dependency injection container
 │   ├── AppLifecycle.swift       # App lifecycle management
 │   ├── ModelManager.swift       # Model management
@@ -290,7 +333,9 @@ retrace/
 │   ├── RetentionManager.swift   # Data retention policies
 │   └── Tests/
 │       ├── FeedbackRecentMetricSupportTests.swift # Feedback-export metric sanitization coverage
+│       ├── InputEventWriterTests.swift # Writer against a real in-memory DB: linking, forced-frame report races, retry, metrics
 │       ├── InPageURLCaptureRoutingTests.swift
+│       ├── LogFileTests.swift       # Log file: ordering, tail reads, rotation, non-blocking appends
 │       ├── LoggingSystemTests.swift # Structured error context, error frequency, and crash logging coverage
 │       ├── MasterKeyManagerTests.swift
 │       ├── ServiceContainerRewindCutoffTests.swift # Rewind cutoff defaults and latest-frame probe coverage
@@ -302,10 +347,17 @@ retrace/
     ├── AGENTS.md
     ├── RetraceApp.swift         # App entry point
     ├── ContentView.swift        # Root content view
+    ├── Fonts/                   # Bundled OFL fonts (Source Serif 4, IBM Plex Mono); Package.swift `.copy("Fonts")`, build_and_sign.sh copies to Resources/Fonts
     ├── CrashRecoveryHelper/     # Bundled crash-recovery XPC helper executable
     ├── CrashRecoverySupport/    # Shared crash-recovery support code for app + helper targets
     ├── LaunchAgents/            # Embedded SMAppService launch-agent plists
+    ├── Diagnostics/             # Opt-in deep UI trace: run-loop hitch monitor + main-thread stack sampler, breadcrumbs, 1s ticks (see UI/AGENTS.md)
     ├── Components/              # Reusable UI components (MenuBarManager, HotkeyManager, etc.)
+    │   ├── AppTheme.swift       # Linen/Dusk tokens (adaptive colors), type scale, spacing/radius, elevation, button + card styles
+    │   ├── AIAskResultExport.swift # Exports retrace://ask run state/result to ai_ask_last.json (opt-in deeplink, used by retracectl)
+    │   ├── RetraceIcon.swift    # Code-drawn icon set, SF Symbol → Retrace icon table, RetraceSymbol, mark/wordmark, NSImage helpers
+    │   ├── RetraceComponents.swift # Badge, Meter, Switch, Field, Tile, SectionHeader
+    │   ├── RetraceFontRegistry.swift # One-time registration of bundled fonts
     │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
     │   ├── HoverLatchedScrollMonitor.swift # Shared nested-scroll latch helper for hover-routed inner scroll regions
     │   └── ProcessMonitorModels.swift # System Monitor snapshot/models + ranking helpers
@@ -314,7 +366,6 @@ retrace/
     ├── Views/
     │   ├── Dashboard/           # App usage analytics views
     │   ├── FullscreenTimeline/  # Timeline scrubbing & playback (10 views)
-    │   ├── Search/              # Search UI (SearchView, ResultRow, FrameViewer)
     │   ├── Settings/            # Settings shell, support components, and extracted section/action files
     │   │   └── Sections/        # Concern-split settings sections, verification flows, and shared actions
     │   ├── Onboarding/          # Onboarding flow
@@ -324,7 +375,7 @@ retrace/
         ├── MenuBar/             # Menu bar XCTestCase files
         ├── Search/              # Search/deeplink XCTestCase files
         ├── Settings/            # Settings XCTestCase files
-        ├── Support/             # Shared XCTest helpers and support-only tests
+        ├── Support/             # Shared XCTest helpers and support-only tests (incl. RetraceIconTests: icon table/geometry + font registration)
         ├── SystemMonitor/       # System monitor XCTestCase files
         └── Timeline/            # Timeline XCTestCase files
 ```
@@ -336,10 +387,11 @@ retrace/
 | Module         | Directory     | Agent File             | Responsibility                                                     |
 | -------------- | ------------- | ---------------------- | ------------------------------------------------------------------ |
 | **DATABASE**   | `Database/`   | `Database/AGENTS.md`   | SQLite schema, FTS5, CRUD operations, migrations                   |
-| **STORAGE**    | `Storage/`    | `Storage/AGENTS.md`    | File I/O, HEVC video encoding (working, not optimized), encryption |
-| **CAPTURE**    | `Capture/`    | `Capture/AGENTS.md`    | CGWindowListCapture API, frame deduplication, metadata extraction  |
+| **STORAGE**    | `Storage/`    | `Storage/AGENTS.md`    | File I/O, HEVC video encoding (working, not optimized), WAL; no file-level encryption |
+| **CAPTURE**    | `Capture/`    | `Capture/AGENTS.md`    | CGWindowList capture + scheduler, redaction, deduplication, metadata |
 | **PROCESSING** | `Processing/` | `Processing/AGENTS.md` | Vision OCR, Accessibility API (no audio transcription yet)         |
-| **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking (no vector search yet) |
+| **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking, Cognitive Memory System (dense vector search, entity mesh, episodic clustering, multi-hop reasoning) |
+| **EXPORT**     | `Export/`     | `Export/AGENTS.md`     | Privacy-filtered input-event + frame export for `retrace-cli export` |
 | **MIGRATION**  | `Migration/`  | `Migration/AGENTS.md`  | Import from Rewind AI (Rewind only, others planned)                |
 | **APP**        | `App/`        | —                      | Coordinator, DI container, data adapter, lifecycle management      |
 | **UI**         | `UI/`         | `UI/AGENTS.md`         | SwiftUI interface (timeline, dashboard, settings, search)          |
@@ -417,12 +469,12 @@ XCTAssertTrue(tables.contains("segment"))  // validates real SQLite schema
 
 ```
 CAPTURE Module:
-  Input:  CGWindowListCapture API (every 2 seconds)
-  Output: CGImage + AppInfo metadata → deduplication (~95% filtered)
+  Input:  CGWindowList one-shot capture, scheduled by interval (default 2 s) / window-change / optional click triggers
+  Output: BGRA CapturedFrame + app/window/URL metadata (excluded windows redacted) → sampled-pixel deduplication
 
 STORAGE Module (Video Path):
   Input:  CGImage stream
-  Output: .mp4 file (HEVC encoded) → {AppPaths.storageRoot}/videos/
+  Output: .mp4 file (HEVC encoded) → {AppPaths.storageRoot}/chunks/YYYYMM/DD/<id> (no extension)
 
 PROCESSING Module (OCR Path):
   Input:  CGImage
@@ -485,12 +537,12 @@ frame (1) ──< (1) doc_segment >── (1) searchRanking_content
 | Language            | Swift 5.9+              | Actors, async/await, Sendable required |
 | UI Framework        | SwiftUI                 | Fully implemented                      |
 | Screen Capture      | CGWindowListCapture     | Legacy API, no privacy indicator       |
-| Video Encoding      | VideoToolbox (HEVC)     | Hardware encoding on Apple Silicon     |
+| Video Encoding      | AVAssetWriter / VideoToolbox (HEVC) | Hardware encoding on Apple Silicon |
 | OCR                 | Vision framework        | macOS native OCR                       |
 | Database            | SQLite + FTS5           | Full-text search built-in              |
-| Encryption          | CryptoKit (AES-256-GCM) | Optional on-device encryption          |
+| Encryption          | SQLCipher (DB, opt-in) + CryptoKit | Keychain master key (`Shared/MasterKeyManager`), AES-GCM text protection; video files are not encrypted |
 | Audio Transcription | whisper.cpp             | Planned (bundled but disabled)         |
-| Vector Search       | llama.cpp               | Planned (prepared but not active)      |
+| Vector Search       | Accelerate (BLAS) + NaturalLanguage | Implemented — `AcceleratedVectorEngine` (Cognitive Memory System) |
 
 ---
 
@@ -614,8 +666,17 @@ Then check which path actually executes and fix the right code.
 ### 8. Never Fall Back to Ad-Hoc Signing in Dev Build Scripts
 
 - `build_and_sign.sh` and `dev.sh` sign dev builds with a stable local identity (`Retrace Dev Local`) instead of ad-hoc (`--sign -`) so macOS Screen Recording/Accessibility grants (TCC) survive every rebuild. If signing fails, both scripts **fail the build** rather than silently falling back to ad-hoc.
+- `build_and_sign.sh` also enforces `Authority=Retrace Dev Local` via `codesign --verify --deep --strict` and `Authority` checks pre- and post-install (for both the app bundle and nested helpers), disarms any running or staged Sparkle updaters before replacing `/Applications/Retrace.app`, and marks `RetraceIsDevBuild = true` (with Sparkle auto-update disabled in dev builds).
 - **Do not "fix" a signing failure by reverting that identity to `--sign -` or otherwise making the fallback silent** — that reintroduces the exact permission-churn problem this setup exists to eliminate, and it won't be obvious until permissions start resetting again. The correct fix is `./scripts/setup_dev_signing_identity.sh` (or `--replace`), never a script change.
 - Full explanation and troubleshooting: see [Code Signing for Local Development](#code-signing-for-local-development) above.
+
+### 9. Rebuild the Installed App Before Live Testing
+
+- The app in `/Applications` only contains your changes after `./build_and_sign.sh` has run. `swift build` / `swift test` leave it untouched, so a live pass without a rebuild tests old code and can hide or invent bugs.
+- **Before any live run of the real app** (computer-use or other UI automation, manual smoke checks, screenshots of the running app, verifying a fix "in the app"), run `./build_and_sign.sh` first and confirm it succeeded. Quit any running Retrace so the new build is the one launched.
+- Offscreen/headless checks (unit tests, `swift test --filter RetraceTests.DesignSystemGalleryTests` snapshot rendering) don't need the installed app and don't need this rebuild.
+- `./dev.sh` is the debug alternative: it runs in place under a separate bundle ID (`io.retrace.app.dev`) with its own permission grants, and does not touch `/Applications`.
+- If signing fails, follow Rule 8 (run `./scripts/setup_dev_signing_identity.sh`); never switch to ad-hoc signing.
 
 ---
 

@@ -1,319 +1,117 @@
 # STORAGE Agent Instructions
 
-You are responsible for the **Storage** module of Retrace. Your job is to implement file storage operations including video segment writing, encryption/decryption, and disk space management.
+You are responsible for the **Storage** module of Retrace: video segment writing (HEVC in an MP4 container), crash-safe write-ahead logging, frame reads, segment rewrite/recovery, and disk/volume health.
 
-**Status**: ✅ HEVC encoding working with VideoToolbox hardware acceleration. **Not yet optimized** - currently using ~50-70GB/month vs target of ~15-20GB/month. **Apple Silicon required** for hardware HEVC encoding. No audio segment storage yet.
+**Status**: HEVC encoding works with hardware acceleration via `AVAssetWriter` (VideoToolbox underneath). **Not yet optimized** for size: expect roughly 50-70GB/month against a 15-20GB/month goal. **Apple Silicon required**. **There is no file-level encryption of video segments** and no `Storage/Encryption/` directory (see "Encryption: what actually exists"). Audio segment storage code exists but is dormant.
 
 ## Your Directory
 
 ```
 Storage/
-├── GeneratorCachePolicy.swift   # Shared idle/LRU eviction policy for AVAsset generator caches
-├── StorageManager.swift         # Main StorageProtocol implementation
-├── SegmentWriterImpl.swift      # SegmentWriter implementation
-├── Encryption/
-│   ├── EncryptionManager.swift  # AES-256-GCM encryption
-│   └── KeychainHelper.swift     # Keychain key storage
+├── StorageManager.swift          # StorageProtocol implementation (actor): writers, reads, rewrite/delete, recovery, size accounting, WAL
+├── IncrementalSegmentWriter.swift # SegmentWriter used in production: raw frames to WAL, then HEVC encoder
+├── SegmentWriterImpl.swift       # Simpler SegmentWriter (no WAL); UNREFERENCED, nothing constructs it
+├── ImageExtractor.swift          # ImageExtractor protocol + HEVCStorageExtractor (Retrace) + AVAssetExtractor (Rewind MP4)
+├── FrameImageEncoder.swift       # FrameImageEncoder: never-upscaling max-side downscale + JPEG/PNG encode of a decoded CGImage (CGContext/ImageIO, safe off the main thread). Used by Export; Tests/FrameImageEncoderTests decode the output and assert exact pixels
+├── ImageExtractor.swift.bak      # STRAY tracked backup file, not compiled; should be removed with `git rm`
+├── GeneratorCachePolicy.swift    # Idle/LRU eviction policy for AVAssetImageGenerator caches
+├── StorageModuleError.swift      # Storage-local RetraceError cases
+├── Audio/
+│   └── AudioSegmentWriter.swift  # Sentence-level M4A writer; dormant (only referenced from commented-out ServiceContainer lines and Processing/Audio)
 ├── FileManager/
-│   ├── DirectoryManager.swift   # Directory structure management
-│   └── StorageHealthMonitor.swift # Disk space + I/O + volume health monitoring
+│   ├── DirectoryManager.swift    # chunks/YYYYMM/DD/<id> layout, temp dir, segment file listing
+│   └── StorageHealthMonitor.swift # Volume mount/eject, free space, I/O latency, keep-alive notifications
 ├── VideoEncoder/
-│   ├── HEVCEncoder.swift        # VideoToolbox HEVC encoding
-│   └── FrameConverter.swift     # Pixel format conversion
-└── Tests/
+│   ├── HEVCEncoder.swift         # AVAssetWriter HEVC encoder, fragmented MP4, tuning + hardware check
+│   └── FrameConverter.swift      # CapturedFrame BGRA bytes to CVPixelBuffer
+├── WAL/
+│   ├── WALManager.swift          # Per-segment write-ahead log of raw frames, quarantine handling
+│   └── RecoveryManager.swift     # Startup recovery: re-encode orphaned WAL sessions, repair unfinalized videos
+└── Tests/                        # StorageTests target (path: Storage/Tests)
+    ├── DirectoryManagerTests.swift
+    ├── HEVCEncoderTests.swift
     ├── StorageManagerTests.swift
-    ├── EncryptionTests.swift
-    └── HEVCEncoderTests.swift
+    └── TestLogger.swift
 ```
 
 ## Protocols You Must Implement
 
 ### 1. `StorageProtocol` (from `Shared/Protocols/StorageProtocol.swift`)
-- Segment writer creation
-- Frame reading from segments
-- Encryption/decryption
-- Storage management
+- Initialize storage directories, create segment writers
+- Read frames (`readFrame`, `readFrameFromWAL` for segments still being written)
+- Segment path/exists/delete, frame counting, video validity (`isVideoValid`)
+- Post-capture rewrite/delete of finalized segments and recovery of interrupted rewrites (`applySegmentRewrite`, `recoverInterruptedSegmentRewrites`, `finishInterruptedSegmentRewriteRecovery`)
+- Storage accounting (`getTotalStorageUsed`, `getStorageUsedForDateRange`, `getAvailableDiskSpace`) and retention cleanup (`cleanupOldSegments`)
 
 ### 2. `SegmentWriter` (from `Shared/Protocols/StorageProtocol.swift`)
-- Append frames to video segment
-- Finalize segment
-- Cancel and cleanup
+- Append frames to a video segment, finalize, cancel and clean up
 
 ## Directory Structure on Disk
 
-Location: `AppPaths.storageRoot` (default: `~/Library/Application Support/Retrace/`, configurable in Settings)
+Location: `AppPaths.storageRoot` (default `~/Library/Application Support/Retrace`, configurable in Settings).
 
 ```
 {storageRoot}/
-├── config.json                    # App configuration
-├── retrace.db                     # SQLite database (owned by DATABASE)
-├── segments/
-│   ├── 2024/
-│   │   ├── 01/
-│   │   │   ├── 15/
-│   │   │   │   ├── segment_abc123.hevc.enc  # Encrypted video
-│   │   │   │   └── segment_def456.hevc.enc
-│   │   │   └── 16/
-│   │   │       └── ...
-│   │   └── 02/
-│   │       └── ...
-│   └── ...
-└── temp/                          # Temporary files during encoding
+├── retrace.db                     # SQLite/SQLCipher database (owned by DATABASE)
+├── chunks/
+│   └── YYYYMM/                    # e.g. 202610
+│       └── DD/                    # e.g. 15
+│           └── <videoID>          # Int64 id, NO extension; the bytes are an MP4 (HEVC)
+├── wal/
+│   └── active_segment_<videoID>/  # frames.bin (raw BGRA frames), frame_id_map.bin, metadata.json
+└── temp/                          # Scratch files (e.g. UUID.mp4 symlinks so AVAsset can open extensionless segments)
 ```
+
+- The `chunks/YYYYMM/DD/<id>` layout is built in `DirectoryManager.segmentURL(for:date:)` and `candidateSegmentURL(for:date:)`; the Rewind importer's chunks directory uses the same shape. Lookup tries the day bucket first, then scans, and accepts both extensionless and `.mp4` names.
+- `AppPaths.segmentsPath` (`{storageRoot}/segments`) exists in `Shared/AppPaths.swift` but the Storage module does not write there.
+- Segments are 5-minute targets (`StorageConfig.segmentDurationSeconds = 300`). Rewrites create hidden `.rewrite-working-<id>.mp4` / `.rewrite-backup-<id>` siblings next to the segment until committed.
+- Rewind data lives under its own root (`AppPaths.rewindStorageRoot/chunks`) and is read through `AVAssetExtractor`.
 
 ## Key Implementation Details
 
-### 1. Video Encoding with VideoToolbox
+### 1. Video encoding
+`HEVCEncoder` (actor) uses `AVAssetWriter` + pixel-buffer adaptor with HEVC, a movie-fragment interval so a segment is readable while still being written, and a 30 fps media timeline (each frame is 1/30 s of video time; `frameIndex` is the position in the video, not a wall-clock offset). Hardware acceleration is verified at initialization and logged. `FrameConverter` builds `CVPixelBuffer`s from BGRA bytes.
 
-Use Apple's hardware-accelerated HEVC encoder:
+### 2. Crash safety (WAL)
+`IncrementalSegmentWriter` writes each raw frame to the WAL (`WALManager`) before encoding, so a crash loses at most the in-flight frame. `RecoveryManager` runs on startup: it replays orphaned WAL sessions into video, checks video validity (`isVideoValid`) and discards unfinalised database video rows, and quarantines unreadable WAL data (`quarantined_segment_*` is discardable, `retained_segment_*` is kept). If the WAL directory is unusable `WALManager` throws `StorageError.walUnavailable` and `StorageManager` writes an emergency diagnostics report.
 
-```swift
-import VideoToolbox
+### 3. Reading frames
+`readFrame` opens the segment with `AVAssetImageGenerator` (via a temp `.mp4` symlink because segment files have no extension). Generators are cached per segment and evicted by `GeneratorCachePolicy`. Segments still being written are read from the WAL (`readFrameFromWAL`).
 
-actor HEVCEncoder {
-    private var compressionSession: VTCompressionSession?
+### 4. Disk and volume health
+`StorageHealthMonitor.shared` posts `storageLow` (<5GB), `storageCriticalLow` (<1GB), `storageHealthy`, `storageSlowIO` (>500ms), `storageInaccessible` and `storageVolumeMounted` notifications. It is the module's fail-safe against full or vanished volumes; do not add silent fallbacks around it.
 
-    func initialize(width: Int, height: Int, config: VideoEncoderConfig) throws {
-        var session: VTCompressionSession?
+## Encryption: what actually exists
 
-        let status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(width),
-            height: Int32(height),
-            codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
-            ] as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &session
-        )
+The old docs described `Storage/Encryption/EncryptionManager.swift` and `KeychainHelper.swift` with `.hevc.enc` files. **Those files do not exist and video segments are written unencrypted.** The real mechanisms are elsewhere:
 
-        guard status == noErr, let session else {
-            throw StorageError.encodingFailed(underlying: "Failed to create session: \(status)")
-        }
+| Mechanism | Where | Notes |
+| --- | --- | --- |
+| SQLCipher database encryption | `Database/DatabaseManager.setEncryptionKey` (`PRAGMA key`) | Opt-in: only when the `encryptionEnabled` default (suite `io.retrace.app`) is true; key generated and stored in Keychain (`AppPaths.keychainService/Account`) |
+| Master key + recovery phrase | `Shared/MasterKeyManager.swift` | Keychain-backed; derives the secret used for OCR-region scrambling/redaction; includes an AES-GCM self-test |
+| AES-GCM protected text | `Shared/ReversibleOCRScrambler.swift` | Protected OCR text (`rtx1.` prefix) and reversible patch scrambling |
 
-        // Configure for screen content
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-
-        // Every frame is a keyframe at 0.5fps
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 1 as CFNumber)
-
-        self.compressionSession = session
-    }
-
-    func encodeFrame(_ pixelBuffer: CVPixelBuffer, timestamp: CMTime) throws -> Data {
-        // Encode and return compressed data
-    }
-}
-```
-
-### 2. Encryption with CryptoKit
-
-Use AES-256-GCM for authenticated encryption:
-
-```swift
-import CryptoKit
-
-struct EncryptionManager {
-    private let key: SymmetricKey
-
-    init(key: SymmetricKey) {
-        self.key = key
-    }
-
-    func encrypt(data: Data) throws -> Data {
-        let sealedBox = try AES.GCM.seal(data, using: key)
-        // Return nonce + ciphertext + tag combined
-        return sealedBox.combined!
-    }
-
-    func decrypt(data: Data) throws -> Data {
-        let sealedBox = try AES.GCM.SealedBox(combined: data)
-        return try AES.GCM.open(sealedBox, using: key)
-    }
-}
-```
-
-### 3. Keychain Key Storage
-
-```swift
-import Security
-
-struct KeychainHelper {
-    static func saveKey(_ key: Data, service: String, account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: key,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-
-        SecItemDelete(query as CFDictionary)  // Remove if exists
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw StorageError.keyNotFound
-        }
-    }
-
-    static func loadKey(service: String, account: String) throws -> Data {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true
-        ]
-
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw StorageError.keyNotFound
-        }
-        return data
-    }
-}
-```
-
-### 4. Segment Writer Implementation
-
-```swift
-public actor SegmentWriterImpl: SegmentWriter {
-    public let segmentID: SegmentID
-    public private(set) var frameCount: Int = 0
-    public let startTime: Date
-
-    private let encoder: HEVCEncoder
-    private let fileHandle: FileHandle
-    private let encryptionManager: EncryptionManager?
-    private var lastFrameTime: Date?
-
-    public func appendFrame(_ frame: CapturedFrame) async throws {
-        // 1. Convert frame data to CVPixelBuffer
-        // 2. Encode with HEVC
-        // 3. Encrypt if enabled
-        // 4. Write to file
-        // 5. Increment frameCount
-    }
-
-    public func finalize() async throws -> VideoSegment {
-        // 1. Flush encoder
-        // 2. Close file handle
-        // 3. Get file size
-        // 4. Return VideoSegment metadata
-    }
-}
-```
-
-### 5. Pixel Buffer Creation
-
-Convert raw image data to CVPixelBuffer for encoding:
-
-```swift
-func createPixelBuffer(from frame: CapturedFrame) throws -> CVPixelBuffer {
-    var pixelBuffer: CVPixelBuffer?
-
-    let attrs: [String: Any] = [
-        kCVPixelBufferCGImageCompatibilityKey as String: true,
-        kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-    ]
-
-    let status = CVPixelBufferCreate(
-        kCFAllocatorDefault,
-        frame.width,
-        frame.height,
-        kCVPixelFormatType_32BGRA,
-        attrs as CFDictionary,
-        &pixelBuffer
-    )
-
-    guard status == kCVReturnSuccess, let buffer = pixelBuffer else {
-        throw StorageError.encodingFailed(underlying: "Failed to create pixel buffer")
-    }
-
-    CVPixelBufferLockBaseAddress(buffer, [])
-    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-
-    let baseAddress = CVPixelBufferGetBaseAddress(buffer)
-    frame.imageData.copyBytes(to: baseAddress!.assumingMemoryBound(to: UInt8.self),
-                               count: frame.imageData.count)
-
-    return buffer
-}
-```
-
-### 6. Reading Frames from Segments
-
-To read a specific frame, you'll need to decode the video:
-
-```swift
-import AVFoundation
-
-func readFrame(segmentID: SegmentID, frameIndex: Int) async throws -> Data {
-    let path = try await getSegmentPath(id: segmentID)
-
-    // Decrypt file first if needed
-    let decryptedURL = try await decryptSegmentToTemp(path)
-    defer { try? FileManager.default.removeItem(at: decryptedURL) }
-
-    let asset = AVAsset(url: decryptedURL)
-    let generator = AVAssetImageGenerator(asset: asset)
-    generator.appliesPreferredTrackTransform = true
-    generator.requestedTimeToleranceBefore = .zero
-    generator.requestedTimeToleranceAfter = .zero
-
-    // Calculate time for frame index (at 0.5fps, each frame is 2 seconds)
-    let time = CMTime(seconds: Double(frameIndex) * 2.0, preferredTimescale: 600)
-
-    let cgImage = try generator.copyCGImage(at: time, actualTime: nil)
-
-    // Convert to Data (JPEG for efficiency)
-    let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-    guard let tiffData = nsImage.tiffRepresentation,
-          let bitmap = NSBitmapImageRep(data: tiffData),
-          let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
-        throw StorageError.fileReadFailed(path: path.path, underlying: "Failed to convert frame")
-    }
-
-    return jpegData
-}
-```
+`SegmentWriterImpl` and `DirectoryManager` carry comments to this effect ("no encryption at file level", "Database is encrypted with SQLCipher instead"). `Storage/Tests/StorageManagerTests.swift` has a stale header mentioning encrypt/decrypt tests; no such tests exist.
 
 ## File Naming Convention
 
 ```
-segment_{uuid}.hevc.enc    # Encrypted HEVC video
-segment_{uuid}.hevc        # Unencrypted (if encryption disabled)
+chunks/YYYYMM/DD/<videoID>      # MP4/HEVC, no extension
 ```
 
 ## Error Handling
 
-Use errors from `Shared/Models/Errors.swift`:
-```swift
-throw StorageError.fileWriteFailed(path: path, underlying: error.localizedDescription)
-throw StorageError.encryptionFailed(underlying: "Invalid key")
-throw StorageError.insufficientDiskSpace
-```
+Use errors from `Shared/Models/Errors.swift` (`StorageError.fileWriteFailed`, `.fileNotFound`, `.walUnavailable`, `.insufficientDiskSpace`, ...). Storage-local cases go in `StorageModuleError.swift`.
 
 ## Testing Strategy
 
-1. Test HEVC encoding with sample frames
-2. Test encryption round-trip (encrypt → decrypt)
-3. Test keychain operations
-4. Test segment creation and finalization
-5. Test frame reading from segments
-6. Test disk space monitoring
-7. Test cleanup of old segments
+Run `swift test --filter StorageTests`. Tests cover HEVC encoding with real frames (`XCTSkip` when HEVC encoding is unavailable), directory layout, segment write/read/rewrite/recovery and WAL behavior. Use temp directories only; never point tests at the live storage root.
 
 ## Dependencies
 
-- **Input from**: CAPTURE module (CapturedFrame to encode and store)
-- **Output to**: UI (frame data for playback), DATABASE (VideoSegment metadata via App layer)
-- **Uses types**: `CapturedFrame`, `VideoSegment`, `SegmentID`, `StorageConfig`, `VideoEncoderConfig`, `EncryptionConfig`
+- **Input from**: CAPTURE (via the App layer: `CapturedFrame` to encode and store)
+- **Output to**: UI (frame data for playback), DATABASE (`VideoSegment` metadata via the App layer)
+- **Uses types**: `CapturedFrame`, `VideoSegment`, `VideoSegmentID`, `StorageConfig`, `VideoEncoderConfig`, `StorageError`
 
 ## DO NOT
 
@@ -322,21 +120,23 @@ throw StorageError.insufficientDiskSpace
 - Store metadata in the database (that's DATABASE's job)
 - Handle OCR or text extraction (that's PROCESSING's job)
 - Make decisions about what to capture (that's CAPTURE's job)
+- Re-introduce docs for files that do not exist (`Encryption/`, `.enc` naming)
 
 ## Performance Targets
 
-- Encoding: <100ms per frame on Apple Silicon (hardware accelerated)
-- Encryption: <10ms per frame
-- File size: ~50-200KB per frame (varies by content complexity)
-- Storage: ~15-20GB per month of continuous capture
+- Encoding: hardware accelerated on Apple Silicon, well under the capture interval per frame
+- Storage: ~15-20GB per month of continuous capture is the goal (current output is higher)
+- `StorageConfig` defaults: 90-day retention, 50GB cap, 300 s segments
 
 ## Getting Started
 
-1. Create `Storage/VideoEncoder/HEVCEncoder.swift` with VideoToolbox encoding
-2. Create `Storage/Encryption/EncryptionManager.swift` with CryptoKit
-3. Create `Storage/Encryption/KeychainHelper.swift`
-4. Create `Storage/SegmentWriterImpl.swift`
-5. Create `Storage/StorageManager.swift` conforming to `StorageProtocol`
-6. Write tests for encoding and encryption
+1. `VideoEncoder/HEVCEncoder.swift` and `FrameConverter.swift`: encode path
+2. `IncrementalSegmentWriter.swift` and `WAL/WALManager.swift`: write path with crash safety
+3. `StorageManager.swift`: public surface (readers, rewrite/delete, recovery, accounting)
+4. `WAL/RecoveryManager.swift`: startup recovery
+5. `FileManager/DirectoryManager.swift`: on-disk layout
 
-Start with the HEVC encoder since that's the core complexity, then add encryption on top.
+## Cleanup Needed (not done here)
+
+- Remove tracked stray file `Storage/ImageExtractor.swift.bak` (`git ls-files` lists it; it differs from `ImageExtractor.swift`).
+- `Storage/SegmentWriterImpl.swift` has no callers; delete it or document why it is kept.

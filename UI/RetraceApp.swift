@@ -253,6 +253,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case exitDueToLockFailure
     }
 
+    enum TerminateAction: Equatable {
+        case terminateNow
+        case flushForSystemPowerOff
+        case flushSkippingConfirmation
+        case presentConfirmation
+        case waitForInFlightDecision
+    }
+
     var menuBarManager: MenuBarManager?
     private var coordinatorWrapper: AppCoordinatorWrapper?
     private var sleepWakeObservers: [NSObjectProtocol] = []
@@ -261,11 +269,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var powerSettingsObserver: NSObjectProtocol?
     private var lowPowerModeObserver: NSObjectProtocol?
     private var pendingPowerSettingsSnapshot: OCRPowerSettingsSnapshot?
-    private var wasRecordingBeforeSleep = false
+    private var wakeResumeTask: Task<Void, Never>?
+    /// A resume cancelled by a new sleep that may still be unwinding; the next resume waits for it first.
+    private var cancelledWakeResumeTask: Task<Void, Never>?
+    private var screenUnlockObserver: NSObjectProtocol?
     private var lastKnownPowerSource: PowerStateMonitor.PowerSource?
     private var lastKnownLowPowerMode: Bool?
     private var isHandlingSystemSleep = false
-    private var isHandlingSystemWake = false
     private var pendingDeeplinkURLs: [URL] = []
     private var shouldShowDashboardAfterInitialization = false
     private var isActivationRevealInFlight = false
@@ -273,6 +283,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isTerminationFlushInProgress = false
     private var isTerminationDecisionInProgress = false
     private var bypassQuitConfirmationPromptOnce = false
+    private var systemIsPoweringOff = false
     private var singleInstanceLockFileDescriptor: CInt = -1
     private var aboutWindowController: NSWindowController?
     private let settingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
@@ -288,13 +299,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let singleInstanceLockRetryDelay: Duration = .milliseconds(100)
     nonisolated private static let watchdogSleepSuspensionSeconds: TimeInterval = 12 * 60 * 60
     nonisolated private static let watchdogWakeGracePeriodSeconds: TimeInterval = 60
+    /// Delay before each wake-resume attempt. Right after wake storage/permissions can lag, so a failed start
+    /// is retried a few times before we give up and let the pause reminder tell the user.
+    private static let wakeResumeAttemptDelays: [Duration] = [.zero, .seconds(2), .seconds(5), .seconds(10)]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        LaunchTrace.beginLaunch()
+        // Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1); no-op otherwise.
+        UIDiagnostics.shared.startIfEnabled()
         // Check if another instance is already running. Relaunches still need to
         // reacquire the lock during handoff, but fresh launches should decide immediately.
         let isRelaunch = UserDefaults.standard.bool(forKey: "isRelaunching")
         let restartDebuggingSession = CrashRecoverySupport.beginRestartDebuggingSession()
         let launchTargetDescription: String
+        // Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1); no-op otherwise.
+        UIDiagnostics.shared.startIfEnabled()
         switch CrashRecoverySupport.currentLaunchTarget() {
         case .appBundle(let url):
             launchTargetDescription = "appBundle(\(url.path))"
@@ -343,11 +362,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func beginPostSingleInstanceLaunchSetup() {
+        LaunchTrace.mark("app.singleInstanceLock")
         TextInputContextMenuAutofillFilter.install()
         setupExternalDashboardRevealObserver()
         setupGhostAppLoggingObservers()
         installMainMenuIfNeeded(force: true)
         applyDockIconVisibilityPreference()
+        LaunchTrace.mark("app.preLaunchSetup")
         finishApplicationLaunch()
     }
 
@@ -363,6 +384,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Initialize the Sparkle updater for automatic updates
         UpdaterManager.shared.initialize()
         UpdaterManager.shared.checkForUpdatesOnStartup()
+        LaunchTrace.mark("app.sparkleUpdater")
 
         // Start main thread hang detection (writes emergency diagnostics if main thread freezes)
         MainThreadHangDetector.shared.start()
@@ -456,7 +478,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = overrideTarget
             item.keyEquivalentModifierMask = modifiers
             if let systemImageName,
-               let symbol = NSImage(systemSymbolName: systemImageName, accessibilityDescription: nil) {
+               let symbol = NSImage.retraceSymbol(systemImageName, pointSize: 14) {
                 symbol.isTemplate = true
                 item.image = symbol
             }
@@ -731,7 +753,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if timedPauseIsActive, let subtitle = timedPauseSubtitle() {
             let subtitleItem = NSMenuItem(title: subtitle, action: nil, keyEquivalent: "")
             subtitleItem.isEnabled = false
-            subtitleItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+            subtitleItem.image = NSImage.retraceSymbol("timer", pointSize: 14)
             menu.addItem(subtitleItem)
             menu.addItem(
                 makeMainMenuItem(
@@ -775,7 +797,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.target = self
         item.keyEquivalentModifierMask = resolvedModifiers
         if let systemImageName,
-           let symbol = NSImage(systemSymbolName: systemImageName, accessibilityDescription: nil) {
+           let symbol = NSImage.retraceSymbol(systemImageName, pointSize: 14) {
             symbol.isTemplate = true
             item.image = symbol
         }
@@ -786,7 +808,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func initializeApp() async {
         // Pre-flight check: Ensure custom storage path is accessible (if set)
         let storagePathAvailable = await checkStoragePathAvailable()
+        LaunchTrace.mark("init.storagePathCheck")
         if !storagePathAvailable {
+            LaunchTrace.finish(reason: "storagePathUnavailable")
             return // User chose to quit or we're waiting for them to reconnect
         }
 
@@ -794,6 +818,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let wrapper = AppCoordinatorWrapper()
             self.coordinatorWrapper = wrapper
             try await wrapper.initialize(autoStartRecording: false)
+            LaunchTrace.mark("init.coordinatorWrapper")
             Log.info("[AppDelegate] Coordinator initialized successfully", category: .app)
 
             configureWatchdogAutoQuit()
@@ -808,15 +833,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             menuBar.setup()
             self.menuBarManager = menuBar
+            LaunchTrace.mark("init.menuBar")
+
+            if UIDiagnostics.isEnabled {
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.control, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.shift, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+            }
 
             // Configure the timeline window controller
             TimelineWindowController.shared.configure(coordinator: wrapper.coordinator)
 
             // Configure the dashboard window controller
             DashboardWindowController.shared.configure(coordinator: wrapper.coordinator)
+            if UIDiagnostics.isEnabled {
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.control, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+                HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.shift, .option, .command]) {
+                    UIDiagnostics.shared.mark()
+                }
+            }
+
 
             // Configure the pause reminder window controller
             PauseReminderWindowController.shared.configure(coordinator: wrapper.coordinator)
+            LaunchTrace.mark("init.windowControllers")
 
             // Setup sleep/wake observers to properly handle segment tracking
             setupSleepWakeObservers()
@@ -824,6 +869,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Setup power settings change observer
             setupPowerSettingsObserver()
             ProcessCPUMonitor.shared.start()
+            LaunchTrace.mark("init.sleepWakeAndMonitors")
 
             Log.info("[AppDelegate] Menu bar and window controllers initialized", category: .app)
 
@@ -832,8 +878,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 coordinator: wrapper.coordinator,
                 autoStartRequested: launchRequestedAutoStart
             )
+            LaunchTrace.mark("init.masterKeyCheck")
             if launchRequestedAutoStart && shouldAllowLaunchAutoStart {
                 await wrapper.autoStartRecordingIfNeeded()
+                LaunchTrace.mark("init.autoStartRecording")
             } else if launchRequestedAutoStart {
                 Log.warning(
                     "[AppDelegate] Skipping launch auto-start because the missing master key flow was deferred",
@@ -870,9 +918,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Show dashboard on first launch (only if no deeplinks)
                 DashboardWindowController.shared.show()
             }
+            LaunchTrace.mark("init.dashboardShown")
+            // First main-queue turn after show approximates "window drawn".
+            DispatchQueue.main.async { LaunchTrace.finish(reason: "firstRunLoopTurnAfterShow") }
 
         } catch {
             Log.error("[AppDelegate] Failed to initialize: \(error)", category: .app)
+            LaunchTrace.finish(reason: "initializeFailed")
         }
     }
 
@@ -982,24 +1034,60 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if isTerminationFlushInProgress {
+        switch Self.terminateAction(
+            systemIsPoweringOff: systemIsPoweringOff,
+            isTerminationFlushInProgress: isTerminationFlushInProgress,
+            isTerminationDecisionInProgress: isTerminationDecisionInProgress,
+            bypassQuitConfirmationPromptOnce: bypassQuitConfirmationPromptOnce
+        ) {
+        case .terminateNow:
             return .terminateNow
-        }
-
-        if isTerminationDecisionInProgress {
+        case .waitForInFlightDecision:
             return .terminateLater
-        }
-
-        if bypassQuitConfirmationPromptOnce {
+        case .flushForSystemPowerOff:
+            // No user to confirm during logout/restart/shutdown: flush straight
+            // through so the crash-recovery helper sees an expected exit instead
+            // of a crash. A modal here would block termination until the system
+            // force-kills the app, wedging the next launch.
+            isTerminationDecisionInProgress = false
+            Log.info("[AppDelegate] Bypassing quit confirmation for system power-off", category: .app)
+            beginTerminationFlush()
+            return .terminateLater
+        case .flushSkippingConfirmation:
             bypassQuitConfirmationPromptOnce = false
             beginTerminationFlush()
             return .terminateLater
+        case .presentConfirmation:
+            isTerminationDecisionInProgress = true
+            presentQuitConfirmationAlert()
+            return .terminateLater
         }
+    }
 
-        isTerminationDecisionInProgress = true
-        presentQuitConfirmationAlert()
+    static func terminateAction(
+        systemIsPoweringOff: Bool,
+        isTerminationFlushInProgress: Bool,
+        isTerminationDecisionInProgress: Bool,
+        bypassQuitConfirmationPromptOnce: Bool
+    ) -> TerminateAction {
+        if isTerminationFlushInProgress {
+            return .terminateNow
+        }
+        if systemIsPoweringOff {
+            return .flushForSystemPowerOff
+        }
+        if isTerminationDecisionInProgress {
+            return .waitForInFlightDecision
+        }
+        if bypassQuitConfirmationPromptOnce {
+            return .flushSkippingConfirmation
+        }
+        return .presentConfirmation
+    }
 
-        return .terminateLater
+    private func handleSystemPowerOff() {
+        systemIsPoweringOff = true
+        Log.info("[AppDelegate] System power-off requested - quit confirmation will be bypassed", category: .app)
     }
 
     private func requestImmediateTermination(skipQuitConfirmation: Bool) {
@@ -1122,27 +1210,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func styleQuitAlertPrimaryButton(_ alert: NSAlert, context: String) {
         guard let quitButton = alert.buttons.first else { return }
 
-        let retraceQuitBlue = NSColor(
-            calibratedRed: 11.0 / 255.0,
-            green: 51.0 / 255.0,
-            blue: 108.0 / 255.0,
-            alpha: 1.0
-        )
+        let retraceQuitAccent = NSColor.retraceAccent
+        let retraceQuitOnAccent = NSColor.retrace(RetraceTokens.onAccent)
 
-        quitButton.appearance = NSAppearance(named: .darkAqua)
-        quitButton.bezelColor = retraceQuitBlue
-        quitButton.contentTintColor = .white
+        quitButton.bezelColor = retraceQuitAccent
+        quitButton.contentTintColor = retraceQuitOnAccent
         quitButton.attributedTitle = NSAttributedString(
             string: quitButton.title,
             attributes: [
-                .foregroundColor: NSColor.white,
+                .foregroundColor: retraceQuitOnAccent,
                 .font: NSFont.systemFont(ofSize: quitButton.font?.pointSize ?? 15, weight: .semibold)
             ]
         )
         quitButton.needsDisplay = true
 
         if let appliedColor = quitButton.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor {
-            Log.debug("[QUIT_ALERT] Applied style context=\(context) fg=\(appliedColor) bezel=\(retraceQuitBlue)", category: .ui)
+            Log.debug("[QUIT_ALERT] Applied style context=\(context) fg=\(appliedColor) bezel=\(retraceQuitAccent)", category: .ui)
         } else {
             Log.warning("[QUIT_ALERT] Failed to read attributed foreground color context=\(context)", category: .ui)
         }
@@ -1620,6 +1703,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         sleepWakeObservers.append(screensWakeObserver)
 
+        // Unlocking is the one thing the user always does when opening the computer. It is a third, redundant
+        // wake trigger: with the pause reminder suppressed while a resume is owed, it guarantees a path back
+        // to recording even if neither didWake nor screensDidWake was delivered.
+        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.startWakeResumeIfNeeded(trigger: "screenUnlocked")
+            }
+        }
+
+        // System power-off (logout/restart/shutdown) must bypass the interactive quit
+        // confirmation: there is no user to click it, and the modal blocks termination
+        // until the system force-kills the app — which then looks like a crash to the
+        // crash-recovery helper and triggers a spurious relaunch on next login.
+        let powerOffObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemPowerOff()
+            }
+        }
+        sleepWakeObservers.append(powerOffObserver)
+
         // Power source change detection - coalesced with sleep/wake observers
         // NSWorkspace doesn't have a direct power change notification, but we can:
         // 1. Check power state on wake (covers most plug/unplug during sleep)
@@ -1764,15 +1875,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isHandlingSystemSleep = true
         defer { isHandlingSystemSleep = false }
 
-        wasRecordingBeforeSleep = await wrapper.coordinator.isCapturing()
+        // Sleeping again mid-resume: drop the in-flight attempt; the pending flag stays set.
+        wakeResumeTask?.cancel()
+        cancelledWakeResumeTask = wakeResumeTask
+        wakeResumeTask = nil
 
-        if wasRecordingBeforeSleep {
-            Log.info("[AppDelegate] System going to sleep - stopping pipeline to finalize current segment", category: .app)
-            do {
-                try await wrapper.coordinator.stopPipeline(persistState: false)
-            } catch {
-                Log.error("[AppDelegate] Failed to stop pipeline on sleep: \(error)", category: .app)
-            }
+        // Only ever *set* the pending flag here. Dark-wake cycles deliver extra willSleep notifications while
+        // capture is already stopped; recomputing it from isCapturing() would erase the owed resume.
+        guard await wrapper.coordinator.isCapturing() else { return }
+
+        // Mark before stopping so the pause reminder never sees "not capturing" without the marker.
+        SleepResumeState.shared.markResumePending()
+        Log.info("[AppDelegate] System going to sleep - stopping pipeline to finalize current segment", category: .app)
+        do {
+            try await wrapper.coordinator.stopPipeline(persistState: false)
+        } catch {
+            Log.error("[AppDelegate] Failed to stop pipeline on sleep: \(error)", category: .app)
         }
     }
 
@@ -1782,27 +1900,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             after: Self.watchdogWakeGracePeriodSeconds,
             reason: "system did wake"
         )
-
-        guard let wrapper = coordinatorWrapper else { return }
-        guard !isHandlingSystemWake else { return }
-        guard wasRecordingBeforeSleep else { return }
-        isHandlingSystemWake = true
-        wasRecordingBeforeSleep = false
-        defer { isHandlingSystemWake = false }
-        schedulePowerSettingsApply()
-
-        if await wrapper.coordinator.isCapturing() {
-            await wrapper.refreshStatus()
-            return
-        }
-
-        Log.info("[AppDelegate] System woke from sleep - resuming pipeline", category: .app)
-        do {
-            try await wrapper.coordinator.startPipeline()
-            await wrapper.refreshStatus()
-        } catch {
-            Log.error("[AppDelegate] Failed to resume pipeline on wake: \(error)", category: .app)
-        }
+        startWakeResumeIfNeeded(trigger: "didWake")
     }
 
     @MainActor
@@ -1819,6 +1917,91 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             after: Self.watchdogWakeGracePeriodSeconds,
             reason: "screens did wake"
         )
+        // didWake is not reliably delivered after dark-wake/maintenance cycles (observed: screensDidWake with
+        // no didWake for hours). The screen coming back on is what the user perceives as "opening the computer".
+        startWakeResumeIfNeeded(trigger: "screensDidWake")
+    }
+
+    /// Resume capture that sleep stopped. Coalesces concurrent triggers (didWake + screensDidWake arrive together).
+    @MainActor
+    private func startWakeResumeIfNeeded(trigger: String) {
+        guard SleepResumeState.shared.isResumePending else { return }
+        guard wakeResumeTask == nil else { return }
+
+        let predecessor = cancelledWakeResumeTask
+        wakeResumeTask = Task { @MainActor [weak self] in
+            // A cancelled predecessor may still be in its "stop again" branch; don't race it.
+            await predecessor?.value
+            await self?.resumeCaptureAfterSleep(trigger: trigger)
+            // If we were cancelled, handleSystemSleep already cleared the reference and a newer task may own it.
+            if !Task.isCancelled {
+                self?.wakeResumeTask = nil
+            }
+            self?.cancelledWakeResumeTask = nil
+        }
+    }
+
+    @MainActor
+    private func resumeCaptureAfterSleep(trigger: String) async {
+        // Let an in-flight sleep stop finish first so we never start and stop in the wrong order.
+        var waitedForSleepStop = 0
+        while isHandlingSystemSleep, waitedForSleepStop < 100 {
+            waitedForSleepStop += 1
+            try? await Task.sleep(for: .milliseconds(100), clock: .continuous)
+        }
+
+        guard let wrapper = coordinatorWrapper else { return }
+        schedulePowerSettingsApply()
+
+        for (attempt, delay) in Self.wakeResumeAttemptDelays.enumerated() {
+            if delay > .zero {
+                try? await Task.sleep(for: delay, clock: .continuous)
+            }
+            // Cancelled by another sleep; the pending flag stays set for the next wake.
+            guard !Task.isCancelled else { return }
+
+            if await wrapper.coordinator.isCapturing() {
+                SleepResumeState.shared.finishResume(succeeded: true)
+                await wrapper.refreshStatus()
+                return
+            }
+            // The user took over with a timed pause while we were waiting; respect it.
+            if MenuBarManager.shared?.isPausedState == true {
+                Log.info("[AppDelegate] Wake resume skipped (\(trigger)): recording is paused by the user", category: .app)
+                SleepResumeState.shared.finishResume(succeeded: true)
+                return
+            }
+
+            Log.info(
+                "[AppDelegate] Resuming pipeline after sleep (trigger=\(trigger), attempt \(attempt + 1)/\(Self.wakeResumeAttemptDelays.count))",
+                category: .app
+            )
+            let attemptStart = Date()
+            do {
+                try await wrapper.coordinator.startPipeline()
+                Log.info(
+                    "[AppDelegate] Pipeline resumed after sleep in \(Int(Date().timeIntervalSince(attemptStart) * 1000))ms",
+                    category: .app
+                )
+                if Task.isCancelled {
+                    // Went back to sleep while starting: stop again and keep owing the resume.
+                    try? await wrapper.coordinator.stopPipeline(persistState: false)
+                    return
+                }
+                SleepResumeState.shared.finishResume(succeeded: true)
+                await wrapper.refreshStatus()
+                return
+            } catch {
+                Log.error("[AppDelegate] Failed to resume pipeline after sleep (attempt \(attempt + 1)): \(error)", category: .app)
+                // A revoked permission will not fix itself in a few seconds; surface it right away.
+                if case AppError.permissionDenied(_) = error { break }
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+        Log.error("[AppDelegate] Giving up resuming pipeline after sleep (trigger=\(trigger))", category: .app)
+        SleepResumeState.shared.finishResume(succeeded: false)
+        await wrapper.refreshStatus()
     }
 
     // MARK: - Recording Control
@@ -2034,7 +2217,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
         if let systemImageName,
-           let symbol = NSImage(systemSymbolName: systemImageName, accessibilityDescription: nil) {
+           let symbol = NSImage.retraceSymbol(systemImageName, pointSize: 14) {
             symbol.isTemplate = true
             item.image = symbol
         }
@@ -2597,6 +2780,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             workspaceCenter.removeObserver(observer)
         }
         sleepWakeObservers.removeAll()
+        if let screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
+            self.screenUnlockObserver = nil
+        }
         powerSettingsApplyTask?.cancel()
         powerSettingsApplyTask = nil
         pendingPowerSettingsSnapshot = nil
@@ -2643,6 +2830,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         switch route {
+        case let .ask(question):
+            TimelineWindowController.shared.showAsk(question: question, source: "AppDelegate.openURLs")
+
         case let .timeline(timestamp):
             Log.info("[AppDelegate] Opening timeline deeplink at timestamp: \(String(describing: timestamp))", category: .app)
             if let timestamp {
@@ -2700,8 +2890,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Appearance
 
     private func configureAppearance() {
-        // Force dark mode - the app UI is designed for dark theme
-        NSApp.appearance = NSAppearance(named: .darkAqua)
+        // Linen (light) or Dusk (dark): follow the stored Auto / Light / Dark preference.
+        RetraceFontRegistry.ensureRegistered()
+        RetraceAppearance.applyStoredPreference()
     }
 }
 

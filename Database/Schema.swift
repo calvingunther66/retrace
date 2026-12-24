@@ -77,6 +77,10 @@ enum Schema {
         static let purge = "purge"
         static let dbStorageSnapshot = "db_storage_snapshot"
 
+        // Input event logging (V24)
+        static let inputEvent = "input_event"
+        static let inputEventAX = "input_event_ax"
+
         // Meta
         static let schemaMigrations = "schema_migrations"
     }
@@ -107,6 +111,12 @@ enum Schema {
     /// Checkpoint WAL every ~4MB (1000 pages × 4KB)
     static let setWALAutocheckpoint = "PRAGMA wal_autocheckpoint=1000;"
 
+    /// Checkpoint policy: TRUNCATE merges WAL frames back into the main database
+    /// file and truncates the WAL file, bounding `-wal` growth on disk.
+    /// Run before close and periodically during idle time — never inside a
+    /// user transaction (checkpoint takes its own locks).
+    static let checkpointSQL = "PRAGMA wal_checkpoint(TRUNCATE);"
+
     /// All pragmas to run on database initialization
     static var initializationPragmas: [String] {
         [
@@ -119,7 +129,10 @@ enum Schema {
         ]
     }
 
-    // Note: auto_vacuum must be set BEFORE creating tables, so it's handled in migration
+    // Note: `setAutoVacuum` is defined above but is intentionally NOT part of `initializationPragmas`
+    // and no migration applies it, so existing and new databases run with auto_vacuum=NONE (SQLite's
+    // default). auto_vacuum only takes effect on an empty database before the first table is created,
+    // or after a full VACUUM; converting an existing database is a deliberate, separate decision.
 
     // ┌─────────────────────────────────────────────────────────────────────────┐
     // │                         SCHEMA MIGRATIONS                               │

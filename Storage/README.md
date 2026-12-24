@@ -1,38 +1,62 @@
 # Storage Module
 
 **Owner**: STORAGE Agent
-**Instructions**: See [CLAUDE-STORAGE.md](../CLAUDE-STORAGE.md)
+**Instructions**: See [AGENTS.md](AGENTS.md)
 
 ## Responsibility
 
-File storage and encryption including:
-- Video segment creation (HEVC encoding via VideoToolbox)
-- File encryption/decryption (CryptoKit AES-256-GCM)
-- Keychain key management
-- Disk space monitoring and cleanup
+- Video segment creation (HEVC in an MP4 container via `AVAssetWriter`, hardware accelerated on Apple Silicon)
+- Crash-safe frame persistence (write-ahead log of raw frames) and startup recovery
+- Frame reads from finalized segments and from segments still being written
+- Segment rewrite/delete with interrupted-operation recovery
+- Disk space, I/O latency and volume health monitoring
 
-## Files to Create
+Not in this module: encryption. Video segments are written **unencrypted**. Database encryption (SQLCipher, opt-in) lives in `Database/`; the Keychain-backed master key is `Shared/MasterKeyManager.swift`; AES-GCM text protection is `Shared/ReversibleOCRScrambler.swift`.
+
+## Files
 
 ```
 Storage/
 ├── StorageManager.swift
-├── SegmentWriterImpl.swift
-├── Encryption/
-│   ├── EncryptionManager.swift
-│   └── KeychainHelper.swift
+├── IncrementalSegmentWriter.swift     # production SegmentWriter (WAL + encoder)
+├── SegmentWriterImpl.swift            # simpler writer, unreferenced
+├── ImageExtractor.swift               # HEVCStorageExtractor (Retrace), AVAssetExtractor (Rewind)
+├── ImageExtractor.swift.bak           # stray tracked backup; remove
+├── GeneratorCachePolicy.swift
+├── StorageModuleError.swift
+├── Audio/AudioSegmentWriter.swift     # dormant
 ├── FileManager/
 │   ├── DirectoryManager.swift
 │   └── StorageHealthMonitor.swift
 ├── VideoEncoder/
 │   ├── HEVCEncoder.swift
 │   └── FrameConverter.swift
+├── WAL/
+│   ├── WALManager.swift
+│   └── RecoveryManager.swift
 └── Tests/
+    ├── DirectoryManagerTests.swift
+    ├── HEVCEncoderTests.swift
     ├── StorageManagerTests.swift
-    ├── EncryptionTests.swift
-    └── HEVCEncoderTests.swift
+    └── TestLogger.swift
 ```
 
-## Protocols to Implement
+## On-disk layout
 
-- `StorageProtocol` (from `Shared/Protocols/StorageProtocol.swift`)
-- `SegmentWriter` (from `Shared/Protocols/StorageProtocol.swift`)
+```
+{storageRoot}/chunks/YYYYMM/DD/<videoID>     # MP4/HEVC, no file extension
+{storageRoot}/wal/active_segment_<videoID>/  # frames.bin, frame_id_map.bin, metadata.json
+{storageRoot}/temp/                          # scratch
+```
+
+## Protocols Implemented
+
+- `StorageProtocol` (`StorageManager`, from `Shared/Protocols/StorageProtocol.swift`)
+- `SegmentWriter` (`IncrementalSegmentWriter`, `SegmentWriterImpl`)
+- `ImageExtractor` (`HEVCStorageExtractor`, `AVAssetExtractor`)
+
+## Running Tests
+
+```bash
+swift test --filter StorageTests
+```
