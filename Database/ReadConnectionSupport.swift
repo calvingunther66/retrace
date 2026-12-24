@@ -251,9 +251,17 @@ public actor SQLiteReadConnectionPool {
         self.nextLeaseID = 1
     }
 
+    /// Runs `body` on a leased read connection.
+    ///
+    /// - Parameter timeout: optional execution deadline, measured from the moment `body` starts (not from checkout).
+    ///   Enforced with a per-lease SQLite progress handler that is removed before the connection goes back to the
+    ///   pool, so an expired deadline can never abort a later borrower's statement. A deadline that fires always
+    ///   surfaces as `SearchError.timeout`, even if `body` swallowed the interrupted step's error and returned
+    ///   truncated rows.
     public func withConnection<T>(
         operation: String,
         traceID: String? = nil,
+        timeout: Duration? = nil,
         _ body: @escaping @Sendable (DatabaseConnection) throws -> T
     ) async throws -> T {
         let lease = try await checkout(operation: operation, traceID: traceID)
@@ -264,6 +272,8 @@ public actor SQLiteReadConnectionPool {
         try Task.checkCancellation()
         return try await Self.runInterruptibleBody(
             connection: lease.connection,
+            operation: operation,
+            timeout: timeout,
             body
         )
     }
@@ -432,13 +442,110 @@ public actor SQLiteReadConnectionPool {
         )
     }
 
+    /// Cancellation and deadline state shared between the body's thread and `onCancel`.
+    ///
+    /// `sqlite3_interrupt` is only ever issued while `finished == false`, under `lock`; the body marks itself
+    /// finished (under the same lock) before the lease is returned to the pool. A cancel that races with
+    /// completion therefore cannot interrupt a statement that belongs to the next borrower of the same connection.
+    private final class BodyGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var deadlineFired = false
+        let deadlineUptimeNanos: UInt64?
+
+        init(timeout: Duration?) {
+            if let timeout {
+                let c = timeout.components
+                let nanos = UInt64(max(0, c.seconds)) &* 1_000_000_000 &+ UInt64(max(0, c.attoseconds) / 1_000_000_000)
+                deadlineUptimeNanos = DispatchTime.now().uptimeNanoseconds &+ nanos
+            } else {
+                deadlineUptimeNanos = nil
+            }
+        }
+
+        func interruptIfRunning(_ db: OpaquePointer) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return }
+            sqlite3_interrupt(db)
+        }
+
+        func markFinished() {
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+
+        func markDeadlineFired() {
+            lock.lock()
+            deadlineFired = true
+            lock.unlock()
+        }
+
+        var didDeadlineFire: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return deadlineFired
+        }
+    }
+
+    /// SQLite calls this every N VM instructions on the thread running the statement; non-zero aborts it.
+    private static let deadlineProgressHandler: @convention(c) (UnsafeMutableRawPointer?) -> Int32 = { context in
+        guard let context else { return 0 }
+        let guardBox = Unmanaged<BodyGuard>.fromOpaque(context).takeUnretainedValue()
+        guard let deadline = guardBox.deadlineUptimeNanos,
+              DispatchTime.now().uptimeNanoseconds >= deadline else {
+            return 0
+        }
+        guardBox.markDeadlineFired()
+        return 1
+    }
+
     private nonisolated static func runInterruptibleBody<T>(
         connection: DatabaseConnection,
+        operation: String,
+        timeout: Duration?,
         _ body: @escaping @Sendable (DatabaseConnection) throws -> T
     ) async throws -> T {
-        let bodyTask = Task.detached(priority: Task.currentPriority) {
+        let bodyGuard = BodyGuard(timeout: timeout)
+        let timeoutMs: Int = timeout.map {
+            let c = $0.components
+            return Int(c.seconds) * 1000 + Int(c.attoseconds / 1_000_000_000_000_000)
+        } ?? 0
+
+        let bodyTask = Task.detached(priority: Task.currentPriority) { () throws -> T in
+            // Everything below runs before the lease can be checked in: the handler is removed and the guard is
+            // marked finished first, so neither a late deadline nor a late cancel can reach the next borrower.
+            defer { bodyGuard.markFinished() }
             try Task.checkCancellation()
-            return try body(connection)
+
+            let db = connection.getConnection()
+            if let db, timeout != nil {
+                sqlite3_progress_handler(
+                    db, 1_000, deadlineProgressHandler,
+                    Unmanaged.passUnretained(bodyGuard).toOpaque()
+                )
+            }
+            defer {
+                if let db, timeout != nil {
+                    sqlite3_progress_handler(db, 0, nil, nil)
+                }
+            }
+
+            let value: T
+            do {
+                value = try withExtendedLifetime(bodyGuard) { try body(connection) }
+            } catch {
+                if bodyGuard.didDeadlineFire {
+                    throw SearchError.timeout(operation: operation, afterMs: timeoutMs)
+                }
+                throw error
+            }
+            if bodyGuard.didDeadlineFire {
+                // The body saw an interrupted step but returned anyway; its rows may be truncated.
+                throw SearchError.timeout(operation: operation, afterMs: timeoutMs)
+            }
+            return value
         }
 
         do {
@@ -447,7 +554,7 @@ public actor SQLiteReadConnectionPool {
             } onCancel: {
                 bodyTask.cancel()
                 if let db = connection.getConnection() {
-                    sqlite3_interrupt(db)
+                    bodyGuard.interruptIfRunning(db)
                 }
             }
             try Task.checkCancellation()

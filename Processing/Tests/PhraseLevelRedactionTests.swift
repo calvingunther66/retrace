@@ -57,8 +57,11 @@ final class PhraseLevelRedactionTests: XCTestCase {
         XCTAssertEqual(result.sanitizedText.regions.map(\.text), ["calendar", "visible"])
     }
 
-    func testPhraseLevelRedactionSkipsWhenSecretIsMissing() {
-        let extracted = makeExtractedText(regions: ["insentions"])
+    /// Fail closed: with no master key the matched text must not be indexed in the clear. It is
+    /// masked (length-preserving, so node offsets stay valid), but no node is flagged redacted
+    /// and nothing is encrypted, because there is no key to keep the original recoverable.
+    func testPhraseMatchIsMaskedNotIndexedInTheClearWhenSecretIsMissing() {
+        let extracted = makeExtractedText(regions: ["login", "insentions", "page"])
 
         let result = FrameProcessingQueue.applyPhraseLevelRedactionForTesting(
             to: extracted,
@@ -66,8 +69,18 @@ final class PhraseLevelRedactionTests: XCTestCase {
             redactionSecret: nil
         )
 
-        XCTAssertTrue(result.redactedCombinedNodeOrders.isEmpty)
-        XCTAssertEqual(result.sanitizedText.regions.map(\.text), ["insentions"])
+        XCTAssertTrue(result.redactedCombinedNodeOrders.isEmpty, "no key: no node may be queued for pixel rewrite")
+        XCTAssertTrue(result.encryptedRedactedTexts.isEmpty)
+        XCTAssertEqual(
+            result.sanitizedText.regions.map(\.text),
+            ["login", String(repeating: " ", count: "insentions".count), "page"]
+        )
+        XCTAssertFalse(result.sanitizedText.fullText.contains("insentions"))
+        XCTAssertEqual(
+            result.sanitizedText.fullText,
+            result.sanitizedText.regions.map(\.text).joined(separator: " "),
+            "fullText must stay the join of regions so node offsets keep resolving"
+        )
     }
 
     func testEncryptedOCRTextRoundTripsWithCorrectNodeContext() throws {

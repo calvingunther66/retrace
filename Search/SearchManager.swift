@@ -11,6 +11,8 @@ public actor SearchManager: SearchProtocol {
     private let ftsEngine: any FTSProtocol
     private let queryParser: QueryParser
     private let resultRanker: ResultRanker
+    private let vectorEngine: AcceleratedVectorEngine?
+    private let entityMesh: EntityMeshManager?
     // ⚠️ RELEASE 2 ONLY - Search highlighting removed for Release 1
     // private let snippetGenerator: SnippetGenerator
 
@@ -18,6 +20,14 @@ public actor SearchManager: SearchProtocol {
 
     private var config: SearchConfig
     private var isInitialized = false
+
+    /// When true, frames that only the dense-vector index matched (no OCR or semantic-FTS hit) may
+    /// fill unused result slots, after being post-filtered against the active `SearchFilters`.
+    /// Off by default: vector hits otherwise only corroborate (upgrade) frames FTS already found.
+    private let vectorOnlyEntryEnabled: Bool
+
+    /// Minimum cosine similarity for a vector candidate to count at all.
+    private static let minimumVectorSimilarity: Float = 0.20
 
     // Statistics
     private var totalSearches = 0
@@ -27,10 +37,16 @@ public actor SearchManager: SearchProtocol {
 
     public init(
         database: any DatabaseProtocol,
-        ftsEngine: any FTSProtocol
+        ftsEngine: any FTSProtocol,
+        vectorEngine: AcceleratedVectorEngine? = nil,
+        entityMesh: EntityMeshManager? = nil,
+        vectorOnlyEntryEnabled: Bool = false
     ) {
+        self.vectorOnlyEntryEnabled = vectorOnlyEntryEnabled
         self.database = database
         self.ftsEngine = ftsEngine
+        self.vectorEngine = vectorEngine
+        self.entityMesh = entityMesh
         self.queryParser = QueryParser()
         self.resultRanker = ResultRanker()
         // ⚠️ RELEASE 2 ONLY - Search highlighting removed for Release 1
@@ -122,13 +138,23 @@ public actor SearchManager: SearchProtocol {
             )
         }
 
-        // Execute FTS search (local OCR text — the primary, higher-fidelity index)
-        let ftsMatches = try await ftsEngine.search(
-            query: searchableColumnsFTSQuery,
-            filters: filters,
-            limit: query.limit,
-            offset: query.offset
-        )
+        // Execute FTS search (local OCR text — the primary, higher-fidelity index).
+        // Sanitization in QueryTokenizer.sanitizeFTSTerm should strip all FTS5-significant
+        // characters before a query reaches here, but this defensive fallback (mirroring the
+        // semantic-index call below) ensures any edge case that slips through produces empty
+        // results instead of crashing search outright.
+        var ftsMatches: [FTSMatch] = []
+        do {
+            ftsMatches = try await ftsEngine.search(
+                query: searchableColumnsFTSQuery,
+                filters: filters,
+                limit: query.limit,
+                offset: query.offset
+            )
+        } catch {
+            Log.warning("[SearchManager] OCR FTS search failed for query '\(searchableColumnsFTSQuery)', returning no OCR matches: \(error.localizedDescription)", category: .search)
+            ftsMatches = []
+        }
 
         // Also search the AI-generated visual-description index — but only on the first page.
         // OCR and semantic are two independent FTS indexes each paginated by their own
@@ -137,21 +163,15 @@ public actor SearchManager: SearchProtocol {
         // set" as an offset into either individual index). Restricting the merge to offset==0
         // means later pages fall back to OCR-only, which is a real limitation (semantic-only
         // matches beyond page 1 won't surface) but a correct one, rather than a subtly broken
-        // "correct-looking" merge on every page.
-        // Also skip when OCR alone already fills the page — a common case for well-populated
-        // OCR indexes with the default page size, and every semantic row fetched in that case
-        // would just be discarded by the merge's `mergedMatches.count < query.limit` guard
-        // below. Narrowing the limit to the remaining slots (rather than a flat `query.limit`)
-        // means semantic never fetches more than it could possibly contribute either.
-        let remainingSlots = query.limit - ftsMatches.count
+        // Search the AI semantic index on page 0 (offset == 0) to surface visual & topic descriptions.
         var semanticMatches: [FTSMatch] = []
-        if query.offset == 0 && remainingSlots > 0 {
+        if query.offset == 0 {
             let semanticFTSQuery = Self.buildSemanticFTSQuery(for: parsed, matchAny: matchAny)
             do {
                 semanticMatches = try await ftsEngine.searchSemantic(
                     query: semanticFTSQuery,
                     filters: filters,
-                    limit: remainingSlots,
+                    limit: query.limit,
                     offset: 0
                 )
             } catch {
@@ -161,27 +181,76 @@ public actor SearchManager: SearchProtocol {
             }
         }
 
-        // Merge: OCR matches win on conflict (already have a searchable snippet), but a frame
-        // that also has a corroborating semantic (AI visual) description is labeled `.both`
-        // rather than plain `.ocr` — that distinction is the whole point of the match-source
-        // signal, so a frame present in both indexes must not silently collapse to `.ocr`.
-        // Semantic-only matches fill in frames OCR search missed entirely. Truncate back to the
-        // requested page size — the merge can otherwise exceed `query.limit`.
-        let semanticFrameIDs = Set(semanticMatches.map(\.frameID))
-        var seenFrameIDs = Set(ftsMatches.map(\.frameID))
-        var mergedMatches: [(match: FTSMatch, matchSource: SearchResult.MatchSource)] =
-            ftsMatches.map { ($0, semanticFrameIDs.contains($0.frameID) ? .both : .ocr) }
+        // Dense Vector Similarity Search. Embed what the user is actually looking for (parsed terms
+        // and phrases), not the raw string: operators like `app:Chrome`, `after:2024-01-01` or
+        // `-excluded` would otherwise be embedded as if they were content.
+        var vectorCandidates: [(frameID: FrameID, similarity: Float)] = []
+        if let vectorEngine, let vectorQueryText = Self.vectorQueryText(for: parsed) {
+            let qVec = await vectorEngine.embedTextOnDevice(vectorQueryText)
+            if qVec.contains(where: { $0 != 0 }) {
+                // Vector-only entry is filtered after retrieval, and the global top-K rarely
+                // intersects a narrow filter, so over-fetch when that path is on.
+                let useVectorOnly = vectorOnlyEntryEnabled && query.offset == 0
+                let fetchLimit = useVectorOnly ? max(query.limit * 5, 100) : query.limit
+                do {
+                    let nearest = try await vectorEngine.searchNearest(queryVector: qVec, limit: fetchLimit)
+                    vectorCandidates = nearest.filter { $0.similarity >= Self.minimumVectorSimilarity }
+                } catch {
+                    // Additive signal; never let it break OCR search.
+                    Log.warning("[SearchManager] Vector search failed, continuing without it: \(error.localizedDescription)", category: .search)
+                }
+            }
+        }
+        let vectorFrameIDs = Set(vectorCandidates.map(\.frameID))
+
+        // Merge results:
+        // 1. Corroborated frames that match BOTH OCR and (Semantic FTS or Dense Vector) rank highest (.both).
+        // 2. High-signal semantic matches that OCR missed (.semantic).
+        // 3. Raw OCR-only matches (.ocr).
+        let semanticFrameIDs = Set(semanticMatches.map(\.frameID)).union(vectorFrameIDs)
+        var seenFrameIDs = Set<FrameID>()
+        var mergedMatches: [(match: FTSMatch, matchSource: SearchResult.MatchSource)] = []
+
+        // Pass 1: Corroborated matches (present in both OCR and semantic/vector)
+        for match in ftsMatches where semanticFrameIDs.contains(match.frameID) {
+            guard mergedMatches.count < query.limit else { break }
+            mergedMatches.append((match, .both))
+            seenFrameIDs.insert(match.frameID)
+        }
+
+        // Pass 2: Semantic matches (visual summaries, on-device topic descriptions)
         for match in semanticMatches where !seenFrameIDs.contains(match.frameID) {
             guard mergedMatches.count < query.limit else { break }
             mergedMatches.append((match, .semantic))
             seenFrameIDs.insert(match.frameID)
         }
 
+        // Pass 3: Remaining OCR-only matches
+        for match in ftsMatches where !seenFrameIDs.contains(match.frameID) {
+            guard mergedMatches.count < query.limit else { break }
+            mergedMatches.append((match, .ocr))
+            seenFrameIDs.insert(match.frameID)
+        }
+
+        // Pass 4 (flagged): vector-only matches fill slots left over after FTS, post-filtered
+        // against the active filters. First page only, for the same pagination reason as the
+        // semantic-FTS merge above.
+        var vectorOnlyResults: [SearchResult] = []
+        if vectorOnlyEntryEnabled, query.offset == 0, mergedMatches.count < query.limit {
+            vectorOnlyResults = await resolveVectorOnlyResults(
+                candidates: vectorCandidates,
+                excluding: seenFrameIDs,
+                filters: filters,
+                slots: query.limit - mergedMatches.count
+            )
+        }
+
         // Convert FTS matches to SearchResults
         var results: [SearchResult] = []
+        // One batched lookup for segment info instead of one query per match.
+        let framesByID = try await database.getFrames(ids: mergedMatches.map { $0.0.frameID })
         for (match, matchSource) in mergedMatches {
-            // Get frame reference to get segment info
-            if let frame = try await database.getFrame(id: match.frameID) {
+            if let frame = framesByID[match.frameID] {
                 // ⚠️ RELEASE 2 ONLY - Use simple matched text extraction for Release 1
                 let matchedText = match.snippet.components(separatedBy: " ").prefix(5).joined(separator: " ")
 
@@ -208,6 +277,8 @@ public actor SearchManager: SearchProtocol {
             }
         }
 
+        results.append(contentsOf: vectorOnlyResults)
+
         // Rank results
         let rankedResults = resultRanker.rank(results, forQuery: query.text)
 
@@ -229,6 +300,53 @@ public actor SearchManager: SearchProtocol {
         )
     }
 
+    /// Text to embed for the dense-vector query: the parsed terms and phrases only. Nil when the
+    /// query has no content words (e.g. a bare `app:Chrome`), in which case vector search is skipped.
+    static func vectorQueryText(for parsed: ParsedQuery) -> String? {
+        let parts = (parsed.searchTerms + parsed.phrases)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// Resolves vector-only candidates (best similarity first) into results, admitting a frame only
+    /// if it passes `VectorCandidateFilter`. Bounded: at most `slots` results and one frame lookup
+    /// per candidate examined.
+    private func resolveVectorOnlyResults(
+        candidates: [(frameID: FrameID, similarity: Float)],
+        excluding seen: Set<FrameID>,
+        filters: SearchFilters,
+        slots: Int
+    ) async -> [SearchResult] {
+        // Fail closed before touching the database when the filters cannot be honored.
+        guard slots > 0, VectorCandidateFilter.canEvaluate(filters) else { return [] }
+
+        var out: [SearchResult] = []
+        for candidate in candidates where !seen.contains(candidate.frameID) {
+            guard out.count < slots else { break }
+            guard let frame = try? await database.getFrame(id: candidate.frameID),
+                  frame.isEncodedToVideo,
+                  VectorCandidateFilter.admits(frame, filters: filters) else { continue }
+
+            let ocr = try? await database.getOCRTextForFrame(frameID: candidate.frameID.value)
+            let text = (ocr?.mainText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = text.isEmpty ? (frame.metadata.windowName ?? "") : String(text.prefix(160))
+            out.append(SearchResult(
+                id: frame.id,
+                timestamp: frame.timestamp,
+                snippet: snippet,
+                matchedText: snippet.components(separatedBy: " ").prefix(5).joined(separator: " "),
+                relevanceScore: Double(candidate.similarity),
+                metadata: frame.metadata,
+                segmentID: frame.segmentID,
+                videoID: frame.videoID,
+                frameIndex: frame.frameIndexInSegment,
+                matchSource: .semantic
+            ))
+        }
+        return out
+    }
+
     public func search(text: String, limit: Int) async throws -> SearchResults {
         return try await search(query: SearchQuery(text: text, limit: limit))
     }
@@ -239,8 +357,13 @@ public actor SearchManager: SearchProtocol {
         }
 
         // Use prefix search to find matching terms
-        // Search for "prefix*" to get documents containing words starting with prefix
-        let prefixQuery = scopeToSearchableColumns("\(prefix)*")
+        // Search for "prefix*" to get documents containing words starting with prefix.
+        // Sanitize first: an unescaped literal paren/quote/etc. in `prefix` (e.g. typed while
+        // autocompleting `foo(bar`) would otherwise flow straight into the text:()/otherText:()
+        // wrap below and produce a malformed FTS5 MATCH expression — the same root cause as
+        // finding #19, just for the suggestions path rather than the main search path.
+        let sanitizedPrefix = QueryTokenizer.sanitizeFTSTerm(prefix)
+        let prefixQuery = scopeToSearchableColumns("\(sanitizedPrefix)*")
 
         do {
             let results = try await ftsEngine.search(
@@ -371,7 +494,7 @@ public actor SearchManager: SearchProtocol {
     /// Build an FTS query that searches OCR columns and applies exclusions globally.
     /// Example: `haseab -wave` becomes:
     /// `((text:(haseab*)) OR (otherText:(haseab*))) NOT ((text:(wave)) OR (otherText:(wave)))`
-    static func buildScopedFTSQuery(for parsed: ParsedQuery, matchAny: Bool = false) -> String {
+    public static func buildScopedFTSQuery(for parsed: ParsedQuery, matchAny: Bool = false) -> String {
         let includeQuery = buildIncludeFTSQuery(for: parsed, matchAny: matchAny)
         let trimmedInclude = includeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInclude.isEmpty else { return includeQuery }
@@ -391,7 +514,7 @@ public actor SearchManager: SearchProtocol {
     /// `buildScopedFTSQuery`, this is NOT column-scoped — `semanticRanking` has a single
     /// `description` column, so a `text:`/`otherText:` prefix (valid only on the OCR table)
     /// would be a malformed FTS5 column reference here.
-    static func buildSemanticFTSQuery(for parsed: ParsedQuery, matchAny: Bool = false) -> String {
+    public static func buildSemanticFTSQuery(for parsed: ParsedQuery, matchAny: Bool = false) -> String {
         let includeQuery = buildIncludeFTSQuery(for: parsed, matchAny: matchAny)
         let trimmedInclude = includeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInclude.isEmpty else { return includeQuery }

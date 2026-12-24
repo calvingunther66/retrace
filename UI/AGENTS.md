@@ -2,6 +2,8 @@
 
 You are the **UI** agent responsible for building the SwiftUI interface for Retrace.
 
+> **Live-testing the real app? Run `./build_and_sign.sh` first.** The installed app in `/Applications` is stale until you do; `swift build`/`swift test` don't update it. See root `AGENTS.md` Critical Rule 9.
+
 **Status**: ✅ Fully implemented with modern SwiftUI design. Timeline, dashboard, search, settings, onboarding, feedback, and bundled crash-recovery helper integration all working. Global hotkeys functional (Cmd+Shift+T for timeline, Cmd+Shift+D for dashboard). Menu bar integration complete. Automatic move-to-Applications prompting has been removed. **Apple Silicon required**. Audio transcription UI not implemented (planned for future release).
 
 ## Your Directory
@@ -15,12 +17,14 @@ UI/
 │   ├── SafariInPageURLMenu.imageset/   # Safari screenshot: open Develop > Developer Settings
 │   ├── SafariInPageURLToggle.imageset/ # Safari screenshot: enable Allow JavaScript from Apple Events
 │   └── SafariInPageURLAllow.imageset/  # Safari screenshot: confirmation dialog with Allow button
+├── Diagnostics/                        # Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1) -> ~/Library/Logs/Retrace/ui-trace.jsonl
+│   ├── UIDiagnostics.swift             # Facade: enable flag, emit(), mark (⌃⌥⌘M), render() body counters, observe() objectWillChange rates
+│   ├── UITraceWriter.swift             # Buffered off-thread JSONL writer (independent of Log.*; keeps one .prev session)
+│   ├── HitchMonitor.swift              # Main run-loop iteration timing (src/commit/post phases) + watcher thread sampling main's stack
+│   ├── StackSampler.swift              # thread_suspend + arm64 frame-pointer walk (no allocation while suspended) + dladdr symbolication
+│   ├── UIBreadcrumbs.swift             # NSEvent monitor (no key characters), window/app/workspace/app-defined notifications
+│   └── ProcessSampler.swift            # 1s tick: frame stats, CPU, main-thread CPU, footprint, hot threads (+ bgstack samples)
 ├── Views/
-│   ├── Timeline/
-│   │   ├── TimelineView.swift           # Main timeline scrubber
-│   │   ├── TimelineBar.swift            # Horizontal scrollable bar
-│   │   ├── FrameThumbnail.swift         # Individual frame preview
-│   │   └── SessionIndicator.swift       # App session markers
 │   ├── FullscreenTimeline/
 │   │   ├── SpotlightSearchOverlay.swift # Primary search overlay UI
 │   │   ├── SearchFilterBar.swift        # Search filters and controls
@@ -31,9 +35,6 @@ UI/
 │   ├── Dashboard/
 │   │   ├── DashboardView.swift          # Main dashboard
 │   │   ├── ChangelogView.swift          # Appcast-powered release notes view
-│   │   ├── AnalyticsCard.swift          # Stats widgets
-│   │   ├── MigrationPanel.swift         # Import UI
-│   │   └── SupportLink.swift            # Twitter/support
 │   ├── Feedback/
 │   │   ├── FeedbackFormView.swift       # Feedback sheet with form, sending, and success states
 │   │   ├── FeedbackDiagnosticsPresentation.swift # Feedback diagnostics section building + readable formatting helpers
@@ -90,11 +91,17 @@ UI/
 │   └── CrashRecoverySupport.swift       # Shared crash-recovery constants, disconnect suppression, and XPC protocol
 ├── LaunchAgents/
 │   └── io.retrace.app.crash-recovery.plist # SMAppService launch-agent plist for crash recovery
+├── Fonts/                              # Source Serif 4 + IBM Plex Mono (OFL) bundled for the design system; registered by RetraceFontRegistry
 ├── Components/
+│   ├── AppTheme.swift                   # Linen/Dusk design tokens (adaptive Color/NSColor), type scale, spacing/radius, elevation, button/card styles, RetraceAppearance
+│   ├── RetraceIcon.swift                # Stroke icon set drawn in code (24 grid), SF Symbol → icon table, RetraceSymbol/RetraceIconView, RetraceMarkView/RetraceWordmark, NSImage.retraceSymbol/retraceMenuBarMark
+│   ├── RetraceComponents.swift          # RetraceBadge, RetraceMeter, RetraceSwitchStyle, RetraceField, RetraceTile, RetraceSectionHeader
+│   ├── RetraceFontRegistry.swift        # One-time bundled font registration with system serif/mono fallback
 │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
-│   ├── BoundingBoxOverlay.swift         # Text region highlighting
+│   ├── AnalyticsCard.swift              # Stats widgets
+│   ├── MigrationPanel.swift             # Import UI
+│   ├── SessionIndicator.swift           # App session markers
 │   ├── CrashRecoveryManager.swift       # App-side SMAppService/XPC lifecycle manager
-│   ├── SessionTimeline.swift            # App session visualization
 │   ├── DeeplinkHandler.swift            # URL scheme routing
 │   ├── LaunchMenuRouting.swift          # Shared dashboard/timeline/settings/system-monitor routing and frontmost-window checks for app/status menus
 │   ├── AppMetadataCache.swift           # App name/icon lookup caches and app icon view
@@ -121,7 +128,6 @@ UI/
 │   ├── FeedbackViewModel.swift          # Feedback form state, diagnostics, export, submission
 │   ├── FeedbackSubmissionProgress.swift # Feedback submission stage copy/progress metadata
 │   ├── QuickCommentComposerViewModel.swift # Standalone quick-comment target, tag, attachment, and submit state
-│   ├── SettingsViewModel.swift
 │   └── Settings/
 │       ├── SettingsShellViewModel.swift
 │       ├── GeneralSettingsViewModel.swift
@@ -136,9 +142,10 @@ UI/
     ├── BuildInfoAndUpdaterTests.swift    # Build metadata formatting + updater version fallback tests
     ├── CommentComposerTargetContextTests.swift # Comment-target utilities and quick-comment persisted-preview source coverage
     ├── CrashRecoverySupportTests.swift   # Crash-recovery bundle resolution and registration policy coverage
+    ├── CrashRecoveryRegistrationGuardTests.swift # Registration preflight, helper-aware build identity, crash-loop quarantine (real temp .app bundles)
     ├── CrashReportSupportTests.swift     # Dashboard crash/WAL report discovery and launch-context coverage
     ├── CumulativeScreenTimeTrackerTests.swift # Persisted screen-time reconciliation coverage for milestone/reminder thresholds
-    ├── QuitConfirmationPresentationTests.swift # Quit alert anchor-window selection coverage
+    ├── QuitConfirmationPresentationTests.swift # Quit alert anchor-window selection + system power-off bypass coverage
     ├── FeedbackExportTests.swift         # Feedback report export formatting coverage
     ├── FeedbackSubmissionProgressTests.swift # Feedback sending-state sequence coverage
     ├── HyperlinkMappingTests.swift       # Stored hyperlink row to OCR-node mapping coverage
@@ -158,7 +165,9 @@ UI/
     ├── Search/                           # Search/deeplink/overlay XCTestCase files
     ├── Settings/                         # Settings-focused XCTestCase files, including shell/view-model coverage
     ├── Support/                          # Shared XCTest helpers and support-only tests
-    │   └── FocusableTextInputSupportTests.swift # Borderless text-input keyboard shortcut, right-click deferral, and menu-filter coverage
+    │   ├── FocusableTextInputSupportTests.swift # Borderless text-input keyboard shortcut, right-click deferral, and menu-filter coverage
+    │   ├── SnapshotRenderer.swift        # Offscreen NSHostingView → PNG renderer (light/dark, 2x) + WCAG contrast helper; output in .build/ui-gallery/
+    │   └── DesignSystemGalleryTests.swift # Renders Linen/Dusk components/real views at several widths + token WCAG contrast assertions
     ├── SystemMonitor/                    # System monitor XCTestCase files
     ├── Timeline/TimelineCoordinatorVisibilityDecisionTests.swift # Timeline coordinator visibility generation/race policy coverage
     ├── Timeline/TimelineCopyFeedbackTests.swift # Timeline copy image/text toast feedback coverage
@@ -409,8 +418,6 @@ struct BoundingBoxOverlay: View {
 │  │                                              │  │
 │  │ Status: Ready to import                      │  │
 │  └─────────────────────────────────────────────┘  │
-│                                                     │
-│  Made with ♥ by @haseab • x.com/haseab_            │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -483,10 +490,7 @@ struct BoundingBoxOverlay: View {
 - Error handling (show failed videos)
 - "Import Complete" notification
 
-**Support Link**:
-- Small footer: "Made with ♥ by @haseab"
-- Links to: `https://x.com/haseab_`
-- Opens in default browser
+**Footer**: none. The credits/support/help/version bar was removed; feedback stays reachable from the menu bar, the app context menu and the Dashboard banners. A debug-only tools menu remains under `#if DEBUG`.
 
 ### 5. Settings View
 
@@ -612,47 +616,20 @@ struct BoundingBoxOverlay: View {
 
 ## Design System
 
-### Colors
+The UI follows the "Calvin Gunther" design system: **Linen** (light) and **Dusk** (dark). Source of truth is `AppTheme.swift`;
+do not use literal colors, system fonts, SF Symbols or ad-hoc radii/shadows in views.
 
-```swift
-extension Color {
-    static let retraceAccent = Color.blue
-    static let retraceDanger = Color.red
-    static let retraceSuccess = Color.green
-    static let retraceWarning = Color.orange
-
-    // Session colors (hashed from bundle ID)
-    static func sessionColor(for bundleID: String) -> Color {
-        let hash = bundleID.hashValue
-        let hue = Double(abs(hash) % 360) / 360.0
-        return Color(hue: hue, saturation: 0.6, brightness: 0.8)
-    }
-}
-```
-
-### Typography
-
-```swift
-extension Font {
-    static let retraceTitle = Font.system(size: 28, weight: .bold)
-    static let retraceHeadline = Font.system(size: 17, weight: .semibold)
-    static let retraceBody = Font.system(size: 15, weight: .regular)
-    static let retraceCaption = Font.system(size: 13, weight: .regular)
-    static let retraceMono = Font.system(size: 13, weight: .regular, design: .monospaced)
-}
-```
-
-### Spacing
-
-```swift
-extension CGFloat {
-    static let spacingXS: CGFloat = 4
-    static let spacingS: CGFloat = 8
-    static let spacingM: CGFloat = 16
-    static let spacingL: CGFloat = 24
-    static let spacingXL: CGFloat = 32
-}
-```
+- **Color**: adaptive tokens only — `.retracePage`, `.retraceSurface`, `.retraceSurfaceSunken`, `.retraceSurfaceHover`, `.retraceInk`, `.retraceInk2`,
+  `.retraceMuted` (page/surface only), `.retraceBorder` (hairlines), `.retraceBorderStrong` (control edges), `.retraceAccent` (clay, the single voice),
+  `.retraceAccentWash`, `.retraceGood/Warning/Critical` + `…Bg`, `.retraceSeries1…3`. Legacy names (`retracePrimary`, `retraceSecondary`, …) map onto them.
+  Data colors (app segment colors, tag colors, search highlights over screenshots) stay functional.
+- **Appearance**: follows Auto/Light/Dark via `RetraceAppearance`; the fullscreen timeline is always Dusk.
+- **Type**: Source Serif 4 (`.retraceTitle`, `.retraceTitle2`, `.retraceBody`, `.retraceCallout`, `.retraceCaption`, `.retraceMeta` italic, `.retraceLabel`) and IBM Plex Mono for numbers/IDs/code (`.retraceMono*`, `.retraceLargeNumber`).
+- **Shape/depth**: 1px hairlines, `.radiusSm/Md/Lg`, `.retraceElevation(.sm/.md/.lg)`; no gradients, glass or glows. Spacing `.space1…space7`.
+- **Components**: `RetraceButtonStyle(.primary/.secondary/.ghost/.danger)` (one primary per view), `.retraceCard()`, `RetraceBadge`, `RetraceMeter`, `RetraceSwitchStyle`, `RetraceField`, `RetraceTile`.
+- **Icons**: `RetraceSymbol("sf.symbol.name", size:)` renders the Retrace stroke icon mapped in `RetraceIcons.table` (falls back to the SF Symbol). Add new glyphs to `RetraceGlyphLibrary` and the table;
+  native menus use `NSImage.retraceSymbol`. Brand: `RetraceMarkView` / `RetraceWordmark`; menu bar `NSImage.retraceMenuBarMark()`.
+- **Fonts** live in `UI/Fonts` (OFL) and are registered once at launch (`RetraceFontRegistry.ensureRegistered()`).
 
 ## Performance Requirements
 
@@ -691,15 +668,12 @@ You depend on:
 - `UI/` - All files in this directory
 - Do NOT modify files in other modules
 
-## Getting Started
+## UI Diagnostics (dev-only deep trace)
 
-1. Create SwiftUI views starting with `TimelineView`
-2. Implement `DeeplinkHandler` for URL routing
-3. Build `SpotlightSearchOverlay` with FTS integration
-4. Add `BoundingBoxOverlay` component
-5. Create `SettingsView` with all preferences
-6. Build `DashboardView` with analytics
-7. Add keyboard shortcut handling
-8. Add UI tests for behaviorally significant flows when warranted
-
-Focus on getting the timeline + search working first before polishing dashboard/settings.
+Hidden developer tool, off by default: `scripts/retracectl.sh diag-on`, relaunch, use the app, press **⌃⌥⌘M**
+(or menu bar → "Mark UI Issue") when something feels wrong, then `scripts/retracectl.sh diag-analyze`.
+It is not a user-facing feature, so it deliberately has no `daily_metrics` instrumentation (Critical Rule 7).
+Never log typed characters or other apps' window titles in this trace. To count a new SwiftUI view's body
+evaluations add `let _ = UIDiagnostics.render("Name.body")`; to watch a view model's publish rate call
+`UIDiagnostics.shared.observe(self, name:)` at the end of its init. Profile on the signed release build
+(`./build_and_sign.sh`), not `dev.sh`: debug SwiftUI hitches for reasons that don't exist in release.

@@ -19,13 +19,9 @@ You are the **MIGRATION** agent responsible for importing data from third-party 
 ```
 Migration/
 ├── MigrationManager.swift      # Main coordinator, manages all importers
-├── Importers/
-│   ├── RewindImporter.swift    # Rewind AI importer
-│   └── [Future importers...]
-├── State/
-│   └── [State persistence files]
-└── Tests/
-    └── MigrationTests.swift
+└── Importers/
+    ├── RewindImporter.swift    # Rewind AI importer
+    └── [Future importers...]
 ```
 
 ## Supported Sources (Current & Planned)
