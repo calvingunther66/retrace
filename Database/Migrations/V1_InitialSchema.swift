@@ -41,7 +41,8 @@ struct V1_InitialSchema: Migration {
         // We cannot set PRAGMAs here because:
         // 1. MigrationRunner wraps migrations in a transaction
         // 2. PRAGMA auto_vacuum, journal_mode, and synchronous cannot be changed inside transactions
-        // 3. DatabaseManager already configures these before calling runMigrations()
+        // 3. DatabaseManager already configures journal_mode/synchronous before calling runMigrations()
+        //    (auto_vacuum is NOT applied anywhere; see the note in Schema.swift)
 
         Log.debug("✓ PRAGMAs already configured by DatabaseManager")
     }

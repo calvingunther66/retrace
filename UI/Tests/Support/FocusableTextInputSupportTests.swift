@@ -27,7 +27,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testFocusableTextFieldCommandASelectsAllUsingCharacterEquivalent() throws {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -40,6 +40,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         textField.selectText(nil)
 
         guard let editor = window.fieldEditor(true, for: textField) as? NSTextView else {
@@ -70,7 +71,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testFocusableTextFieldCommandCCallsFieldEditorCopy() throws {
         let window = ClipboardSpyWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -83,6 +84,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         textField.selectText(nil)
 
         let commandC = try XCTUnwrap(
@@ -106,7 +108,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testFocusableTextFieldCommandVCallsFieldEditorPaste() throws {
         let window = ClipboardSpyWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -119,6 +121,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         textField.selectText(nil)
 
         let commandV = try XCTUnwrap(
@@ -142,7 +145,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testFocusableTextFieldCommandReturnInvokesCommandReturnCallback() throws {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -179,7 +182,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testSyncResponderFocusStartsEditingWhenFocusIsRequestedProgrammatically() {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -192,6 +195,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
 
         FocusableTextInput.syncResponderFocus(for: textField, wantsFocus: true)
 
@@ -202,7 +206,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testCoordinatorRestoresEditingWhenAppKitEndsEditingButFocusIsStillRequested() {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -215,6 +219,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
         contentView.addSubview(textField)
 
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         textField.selectText(nil)
         _ = window.makeFirstResponder(nil)
 
@@ -251,7 +256,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testShouldDeferRightClickToTextInputWhenHitEditableTextField() throws {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -281,7 +286,7 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     func testShouldNotDeferRightClickOutsideEditableTextInput() throws {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 120),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -373,13 +378,14 @@ final class FocusableTextInputSupportTests: XCTestCase {
 
     private func makeWindowForDropdownHitTesting() -> NSWindow {
         let window = KeyableWindow(
-            contentRect: NSRect(x: 420, y: 260, width: 360, height: 220),
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 360, height: 220),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         window.contentView = NSView(frame: window.contentRect(forFrameRect: window.frame))
         window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
         addTeardownBlock { window.orderOut(nil) }
         return window
     }

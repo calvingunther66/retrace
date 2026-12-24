@@ -283,6 +283,10 @@ public actor DatabaseManager: DatabaseProtocol {
     private let storageRootPath: String
     private let inMemorySharedConnection: SharedSQLiteConnection?
     private var isInitialized = false
+    private let safety: DatabaseSafetyConfiguration
+    /// Metric events produced before the `daily_metrics` table is guaranteed to exist (pre-migration
+    /// backup outcomes); flushed once migrations have run.
+    private var pendingMetricEvents: [(type: DailyMetricsQueries.MetricType, timestamp: Date, metadata: String?)] = []
     private var dbActorOperationSequence: UInt64 = 0
     private var dbActorOperationStack: [(id: UInt64, name: String, startedAt: CFAbsoluteTime)] = []
     private static let dbActorSlowHoldWarningMs: Double = 200
@@ -369,7 +373,12 @@ public actor DatabaseManager: DatabaseProtocol {
 
     // MARK: - Initialization
 
-    public init(databasePath: String, storageRootPath: String = AppPaths.expandedStorageRoot) {
+    public init(
+        databasePath: String,
+        storageRootPath: String = AppPaths.expandedStorageRoot,
+        safety: DatabaseSafetyConfiguration = .default
+    ) {
+        self.safety = safety
         if Self.isInMemoryDatabasePath(databasePath) {
             let sharedConnection = SharedSQLiteConnection()
             self.readConnectionPool = SQLiteReadConnectionPool(
@@ -393,6 +402,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Convenience initializer for in-memory database (testing)
     public init() {
+        self.safety = .inert
         let sharedConnection = SharedSQLiteConnection()
         self.readConnectionPool = SQLiteReadConnectionPool(
             label: "retrace",
@@ -446,12 +456,36 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: errorMsg)
         }
         inMemorySharedConnection?.setConnection(db)
+        if let db = db {
+            sqlite3_busy_timeout(db, 5_000)
+        }
         Log.debug("[DatabaseManager] Database opened successfully", category: .database)
         SQLiteRuntimeDiagnostics.log(label: "DatabaseManager/open", db: db)
 
         // Set encryption key (SQLCipher) if encryption is enabled and not in-memory
+        var appliedKeyHex: String?
         if !isInMemory {
-            try await setEncryptionKey()
+            appliedKeyHex = try await setEncryptionKey()
+        }
+
+        // Newer-schema guard. Runs BEFORE executePragmas() because `journal_mode=WAL` is persisted in the
+        // file header: a database we are about to refuse must not be touched, not even by a pragma.
+        let schemaInspection: SchemaInspection
+        do {
+            schemaInspection = try MigrationRunner.checkSchemaCompatibility(db: db!)
+        } catch {
+            if error is DatabaseSchemaError {
+                Log.critical(
+                    "[DatabaseManager] Refusing to open \(expandedPath): \(error.localizedDescription)",
+                    category: .database
+                )
+                // Drop the handle so nothing (a later close() checkpoint, the read pool) operates on a
+                // database we decided not to open.
+                sqlite3_close_v2(db)
+                db = nil
+                inMemorySharedConnection?.setConnection(nil)
+            }
+            throw error
         }
 
         // Enable foreign keys and WAL mode
@@ -463,11 +497,22 @@ public actor DatabaseManager: DatabaseProtocol {
         try verifyFTS5RuntimeSupport()
         Log.debug("[DatabaseManager] FTS5 runtime support verified", category: .database)
 
+        // Pre-migration safety copy. Must run before migrations AND before the post-open mutations below
+        // (ensureInPageURLSchema, offsetAutoincrementFromRewind) so the backup is the pre-upgrade state.
+        if !isInMemory {
+            await takePreMigrationBackupIfNeeded(
+                inspection: schemaInspection,
+                databaseURL: URL(fileURLWithPath: expandedPath),
+                keyHex: appliedKeyHex
+            )
+        }
+
         // Run migrations
         Log.debug("[DatabaseManager] Running migrations...", category: .database)
         let migrationRunner = MigrationRunner(db: db!)
         try await migrationRunner.runMigrations()
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
+        flushPendingMetricEvents()
 
         try FrameQueries.ensureInPageURLSchema(db: db!)
         Log.debug("[DatabaseManager] In-page URL schema verified", category: .database)
@@ -511,9 +556,7 @@ public actor DatabaseManager: DatabaseProtocol {
     }
 
     // MARK: - Audio Transcription Operations
-    // ⚠️ RELEASE 2 ONLY - Audio transcription methods commented out for Release 1
 
-    /*
     /// Insert audio transcription with word-level timestamps
     public func insertAudioTranscription(
         sessionID: String?,
@@ -593,7 +636,6 @@ public actor DatabaseManager: DatabaseProtocol {
         let queries = AudioTranscriptionQueries(db: db)
         return try await queries.getTranscriptionCount()
     }
-    */
 
     // MARK: - Frame Operations
 
@@ -603,11 +645,101 @@ public actor DatabaseManager: DatabaseProtocol {
         }
     }
 
+    // MARK: - Input Events (V24)
+    //
+    // Concrete-only (not on DatabaseProtocol): input logging is an App-layer feature and the
+    // resolver's UPDATEs must run on this actor's write connection, not the query_only read pool.
+
+    /// Persist a batch of input events in one transaction. Returns the new row ids.
+    @discardableResult
+    public func insertInputEvents(_ events: [InputEvent]) async throws -> [Int64] {
+        try withTracedDatabaseOperation("insert_input_events") { db in
+            try InputEventQueries.insertBatch(db: db, events: events)
+        }
+    }
+
+    /// Pair pending events with the frames around them (see `InputEventQueries.resolveLinks`).
+    public func resolveInputEventLinks(
+        nowMs: Int64,
+        minAgeMs: Int64 = 5_000,
+        giveUpAfterMs: Int64 = 30_000,
+        limit: Int = 200
+    ) async throws -> InputEventLinkSummary {
+        try withTracedDatabaseOperation("resolve_input_event_links") { db in
+            try InputEventQueries.resolveLinks(
+                db: db,
+                nowMs: nowMs,
+                minAgeMs: minAgeMs,
+                giveUpAfterMs: giveUpAfterMs,
+                limit: limit
+            )
+        }
+    }
+
+    /// Export-gating facts for a set of frames (redaction, processing/rewrite state, display, video, segment).
+    public func getInputExportFrameInfo(frameIDs: [Int64]) async throws -> [Int64: InputExportFrameInfo] {
+        try withTracedDatabaseOperation("get_input_export_frame_info") { db in
+            try InputEventQueries.exportFrameInfo(db: db, frameIDs: frameIDs)
+        }
+    }
+
+    /// Late-arriving forced-capture correlation for a click that was already stored.
+    @discardableResult
+    public func setInputEventDownFrameTimestamp(eventTsMs: Int64, frameTsMs: Int64) async throws -> Bool {
+        try withTracedDatabaseOperation("set_input_event_down_frame") { db in
+            try InputEventQueries.setDownFrameTimestamp(db: db, eventTsMs: eventTsMs, frameTsMs: frameTsMs)
+        }
+    }
+
+    public func getInputEvents(
+        sinceMs: Int64,
+        untilMs: Int64,
+        kinds: [InputEventKind]? = nil,
+        afterID: Int64 = 0,
+        limit: Int = 500
+    ) async throws -> [InputEvent] {
+        try withTracedDatabaseOperation("get_input_events") { db in
+            try InputEventQueries.fetchRange(
+                db: db,
+                sinceMs: sinceMs,
+                untilMs: untilMs,
+                kinds: kinds,
+                afterID: afterID,
+                limit: limit
+            )
+        }
+    }
+
+    public func getInputEventAXElements(eventID: Int64) async throws -> [InputAXElement] {
+        try withTracedDatabaseOperation("get_input_event_ax") { db in
+            try InputEventQueries.fetchAXElements(db: db, eventID: eventID)
+        }
+    }
+
+    /// Delete events older than `cutoff` (batched). Returns rows deleted.
+    @discardableResult
+    public func deleteInputEvents(olderThan cutoff: Date, limit: Int = 500) async throws -> Int {
+        try withTracedDatabaseOperation("delete_input_events") { db in
+            try InputEventQueries.deleteOlderThan(
+                db: db,
+                cutoffMs: Schema.dateToTimestamp(cutoff),
+                limit: limit
+            )
+        }
+    }
+
     public func getFrame(id: FrameID) async throws -> FrameReference? {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
         return try FrameQueries.getByID(db: db, id: id)
+    }
+
+    public func getFrames(ids: [FrameID]) async throws -> [FrameID: FrameReference] {
+        guard !ids.isEmpty else { return [:] }
+        return try withTracedDatabaseOperation("get_frames_by_ids") { db in
+            try FrameQueries.getByIDs(db: db, ids: ids)
+        }
     }
 
     public func getFrames(from startDate: Date, to endDate: Date, limit: Int) async throws -> [FrameReference] {
@@ -2746,7 +2878,11 @@ public actor DatabaseManager: DatabaseProtocol {
             )
         } catch {
             if transactionOpen {
-                try? executeImmediateSQL("ROLLBACK;", db: db)
+                do {
+                    try executeImmediateSQL("ROLLBACK;", db: db)
+                } catch let rollbackError {
+                    Log.critical("[DatabaseManager] ROLLBACK failed during deletion error recovery", context: rollbackError, category: .database)
+                }
             }
             throw error
         }
@@ -3462,6 +3598,406 @@ public actor DatabaseManager: DatabaseProtocol {
         return (frameCount: frameCount, sessionCount: sessionCount)
     }
 
+    // MARK: - Semantic Indexing
+
+    public func selectPendingSemanticFrames(limit: Int, freshCutoffMs: Int64) async throws -> [SemanticIndexQueries.PendingFrame] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.selectPending(db: db, limit: limit, freshCutoffMs: freshCutoffMs)
+    }
+
+    public func markSemanticFramesSkipped(_ frameIDs: [Int64]) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.markSkipped(db: db, frameIDs: frameIDs)
+    }
+
+    public func markSemanticFramesFailed(_ frameIDs: [Int64], permanently: Bool) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.markFailed(db: db, frameIDs: frameIDs, permanently: permanently)
+    }
+
+    public func markSemanticFramesTransientRetry(_ frameIDs: [Int64]) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.markTransientRetry(db: db, frameIDs: frameIDs)
+    }
+
+    public func markSemanticFramesRetryPending(_ frameIDs: [Int64]) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.markRetryPending(db: db, frameIDs: frameIDs)
+    }
+
+    public func writeSemanticDescription(frameID: Int64, description: String, indexedAtMs: Int64) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.writeDescription(db: db, frameID: frameID, description: description, indexedAtMs: indexedAtMs)
+    }
+
+    public func deleteSemanticDescriptions(frameIDs: [Int64]) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.deleteDescriptions(db: db, frameIDs: frameIDs)
+    }
+
+    public func recordSemanticIndexDispatch(
+        frameIDs: [Int64],
+        lane: String,
+        requestedAtMs: Int64,
+        batchTarget: Int? = nil,
+        arm: String? = nil
+    ) async throws -> Int64 {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.recordDispatch(
+            db: db, frameIDs: frameIDs, lane: lane, requestedAtMs: requestedAtMs, batchTarget: batchTarget, arm: arm
+        )
+    }
+
+    public func updateSemanticIndexRequestTelemetry(requestRowID: Int64, telemetry: SemanticIndexQueries.RequestTelemetry) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.updateRequestTelemetry(db: db, requestRowID: requestRowID, telemetry: telemetry)
+    }
+
+    public func recentArmedSemanticRequests(limit: Int) async throws -> [SemanticIndexQueries.RecentRequestOutcome] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.recentArmedRequests(db: db, limit: limit)
+    }
+
+    public func countVisualIndexingSemanticCompletionsToday(utcDayStartMs: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.countVisualIndexingCompletionsToday(db: db, utcDayStartMs: utcDayStartMs)
+    }
+
+    public func updateSemanticIndexRequestOutcome(requestRowID: Int64, status: String, httpStatus: Int?, errorMessage: String?) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.updateRequestOutcome(db: db, requestRowID: requestRowID, status: status, httpStatus: httpStatus, errorMessage: errorMessage)
+    }
+
+    public func writeBaselineSemanticDescription(frameID: Int64, description: String, indexedAtMs: Int64) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.writeBaselineDescription(db: db, frameID: frameID, description: description, indexedAtMs: indexedAtMs)
+    }
+
+    public func getOCRTextForFrame(frameID: Int64) async throws -> (mainText: String, chromeText: String?, title: String?)? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.getOCRTextForFrame(db: db, frameID: frameID)
+    }
+
+    public func selectPendingBaselineSemanticFrames(limit: Int) async throws -> [SemanticIndexQueries.PendingFrame] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.selectPendingBaseline(db: db, limit: limit)
+    }
+
+    public func countBackfillSemanticRequestsToday(utcDayStartMs: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.countBackfillRequestsToday(db: db, utcDayStartMs: utcDayStartMs)
+    }
+
+    public func countVisualIndexingSemanticRequestsToday(utcDayStartMs: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.countVisualIndexingRequestsToday(db: db, utcDayStartMs: utcDayStartMs)
+    }
+
+    public func countSearchSemanticRequestsToday(utcDayStartMs: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.countSearchRequestsToday(db: db, utcDayStartMs: utcDayStartMs)
+    }
+
+    public func recordSearchRequestDispatch(frameIDs: [Int64], requestedAtMs: Int64) async throws -> Int64 {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.recordDispatch(db: db, frameIDs: frameIDs, lane: "search", requestedAtMs: requestedAtMs)
+    }
+
+    public func updateSearchRequestOutcome(requestRowID: Int64, status: String, httpStatus: Int?, errorMessage: String?) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try SemanticIndexQueries.updateRequestOutcome(db: db, requestRowID: requestRowID, status: status, httpStatus: httpStatus, errorMessage: errorMessage)
+    }
+
+    public func countTotalSemanticRequestsToday(utcDayStartMs: Int64) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.countTotalRequestsToday(db: db, utcDayStartMs: utcDayStartMs)
+    }
+
+    public func getSemanticIndexProgress() async throws -> (indexed: Int, eligibleTotal: Int) {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let indexed = try SemanticIndexQueries.countIndexed(db: db)
+        let eligibleTotal = try SemanticIndexQueries.countEligibleTotal(db: db)
+        return (indexed: indexed, eligibleTotal: eligibleTotal)
+    }
+
+    public func getSemanticIndexDetailedProgress() async throws -> (indexed: Int, eligibleTotal: Int, failed: Int, pending: Int, baselineIndexed: Int, deepIndexed: Int) {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let indexed = try SemanticIndexQueries.countIndexed(db: db)
+        let eligibleTotal = try SemanticIndexQueries.countEligibleTotal(db: db)
+        let failed = try SemanticIndexQueries.countFailed(db: db)
+        let pending = try SemanticIndexQueries.countPending(db: db)
+        let baselineIndexed = try SemanticIndexQueries.countBaselineIndexed(db: db)
+        let deepIndexed = try SemanticIndexQueries.countDeepIndexed(db: db)
+        return (indexed: indexed, eligibleTotal: eligibleTotal, failed: failed, pending: pending, baselineIndexed: baselineIndexed, deepIndexed: deepIndexed)
+    }
+
+    @discardableResult
+    public func resetStalledAndFailedSemanticFrames(includePermanentlyFailed: Bool = false) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.resetStalledAndFailedFrames(db: db, includePermanentlyFailed: includePermanentlyFailed)
+    }
+
+    @discardableResult
+    public func cleanDanglingDispatchedSemanticRequests() async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SemanticIndexQueries.cleanDanglingDispatchedRequests(db: db)
+    }
+
+    // MARK: - Cognitive Memory System Operations
+
+    public func insertCognitiveEpisode(_ episode: CognitiveEpisode) async throws -> Int64 {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.insertEpisode(db: db, episode: episode)
+    }
+
+    public func updateCognitiveEpisode(
+        episodeId: Int64,
+        endTime: Date,
+        title: String?,
+        summary: String?,
+        primaryAppBundleID: String?,
+        keyframeIDs: [Int64]
+    ) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try CognitiveMemoryQueries.updateEpisode(
+            db: db,
+            episodeId: episodeId,
+            endTime: endTime,
+            title: title,
+            summary: summary,
+            primaryAppBundleID: primaryAppBundleID,
+            keyframeIDs: keyframeIDs
+        )
+    }
+
+    public func getCognitiveEpisode(id: Int64) async throws -> CognitiveEpisode? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getEpisode(db: db, id: id)
+    }
+
+    public func getLatestCognitiveEpisode() async throws -> CognitiveEpisode? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getLatestEpisode(db: db)
+    }
+
+    public func getCognitiveEpisodeForFrame(frameId: Int64) async throws -> CognitiveEpisode? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getEpisodeForFrame(db: db, frameId: frameId)
+    }
+
+    public func getCognitiveEpisodes(from startDate: Date, to endDate: Date, limit: Int = 50) async throws -> [CognitiveEpisode] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let startMs = Schema.dateToTimestamp(startDate)
+        let endMs = Schema.dateToTimestamp(endDate)
+        return try CognitiveMemoryQueries.getEpisodes(db: db, from: startMs, to: endMs, limit: limit)
+    }
+
+    public func linkFrameToEpisode(
+        episodeId: Int64,
+        frameId: Int64,
+        salienceScore: Double,
+        isKeyframe: Bool
+    ) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try CognitiveMemoryQueries.linkFrameToEpisode(
+            db: db,
+            episodeId: episodeId,
+            frameId: frameId,
+            salienceScore: salienceScore,
+            isKeyframe: isKeyframe
+        )
+    }
+
+    public func getKeyframesForEpisode(episodeId: Int64) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getKeyframesForEpisode(db: db, episodeId: episodeId)
+    }
+
+    public func upsertMemoryEntity(
+        entityType: String,
+        normalizedValue: String,
+        displayName: String,
+        timestamp: Date = Date()
+    ) async throws -> Int64 {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let tsMs = Schema.dateToTimestamp(timestamp)
+        return try CognitiveMemoryQueries.upsertEntity(
+            db: db,
+            entityType: entityType,
+            normalizedValue: normalizedValue,
+            displayName: displayName,
+            timestampMs: tsMs
+        )
+    }
+
+    public func findMemoryEntity(normalizedValue: String) async throws -> MemoryEntity? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.findEntity(db: db, normalizedValue: normalizedValue)
+    }
+
+    public func findMemoryEntities(type: String? = nil, prefix: String? = nil, limit: Int = 20) async throws -> [MemoryEntity] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.findEntities(db: db, type: type, prefix: prefix, limit: limit)
+    }
+
+    public func recordEntityMention(entityId: Int64, frameId: Int64, confidence: Double = 1.0) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try CognitiveMemoryQueries.recordMention(db: db, entityId: entityId, frameId: frameId, confidence: confidence)
+    }
+
+    public func getEntitiesForFrame(frameId: Int64) async throws -> [MemoryEntity] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getEntitiesForFrame(db: db, frameId: frameId)
+    }
+
+    public func getFramesForEntity(entityId: Int64, limit: Int = 30) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getFramesForEntity(db: db, entityId: entityId, limit: limit)
+    }
+
+    public func recordEntityCoOccurrence(sourceEntityId: Int64, targetEntityId: Int64, timestamp: Date = Date()) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let tsMs = Schema.dateToTimestamp(timestamp)
+        try CognitiveMemoryQueries.recordCoOccurrence(
+            db: db,
+            sourceEntityId: sourceEntityId,
+            targetEntityId: targetEntityId,
+            timestampMs: tsMs
+        )
+    }
+
+    public func recordFrameEntities(
+        frameId: Int64,
+        timestamp: Date,
+        entities: [(entityType: String, normalizedValue: String, displayName: String)]
+    ) async throws -> [MemoryEntity] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let tsMs = Schema.dateToTimestamp(timestamp)
+        return try CognitiveMemoryQueries.recordFrameEntitiesBatch(
+            db: db,
+            frameId: frameId,
+            timestampMs: tsMs,
+            entities: entities
+        )
+    }
+
+    public func getAssociatedEntities(sourceEntityId: Int64, limit: Int = 20) async throws -> [(entity: MemoryEntity, weight: Double)] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getAssociatedEntities(db: db, sourceEntityId: sourceEntityId, limit: limit)
+    }
+
+    public func recordKeyframeVectorMetadata(
+        frameId: Int64,
+        vectorOffset: Int,
+        dimensions: Int,
+        modelName: String,
+        createdAt: Date = Date()
+    ) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        let tsMs = Schema.dateToTimestamp(createdAt)
+        try CognitiveMemoryQueries.recordVectorMetadata(
+            db: db,
+            frameId: frameId,
+            vectorOffset: vectorOffset,
+            dimensions: dimensions,
+            modelName: modelName,
+            createdAtMs: tsMs
+        )
+    }
+
+    public func getAllKeyframeVectorMetadata() async throws -> [(frameId: Int64, offset: Int, dimensions: Int)] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try CognitiveMemoryQueries.getAllVectorMetadata(db: db)
+    }
+
     // MARK: - Maintenance Operations
 
     /// Checkpoint the WAL file (merge WAL into main database and truncate)
@@ -3472,7 +4008,7 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
 
-        let sql = "PRAGMA wal_checkpoint(TRUNCATE);"
+        let sql = Schema.checkpointSQL
         var lastError: String?
 
         for attempt in 1...maxRetries {
@@ -3548,6 +4084,85 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         Log.info("[DatabaseManager] Database statistics analyzed successfully", category: .database)
+    }
+
+    // MARK: - Pre-Migration Backup & Internal Metrics
+
+    private func takePreMigrationBackupIfNeeded(
+        inspection: SchemaInspection,
+        databaseURL: URL,
+        keyHex: String?
+    ) async {
+        let fromVersion = inspection.currentVersion
+        let toVersion = MigrationRunner.latestKnownVersion
+        // Nothing to protect on a fresh database, and nothing to do when already current.
+        guard safety.preMigrationBackup.isEnabled, fromVersion >= 1, toVersion > fromVersion, let db else { return }
+
+        Log.info("[DatabaseManager] \(toVersion - fromVersion) migration(s) pending (v\(fromVersion) -> v\(toVersion)); taking pre-migration backup", category: .database)
+        let outcome = await PreMigrationBackup.run(
+            source: db,
+            databaseURL: databaseURL,
+            keyHex: keyHex,
+            fromVersion: fromVersion,
+            toVersion: toVersion,
+            configuration: safety.preMigrationBackup
+        )
+
+        switch outcome {
+        case .created(let url, let bytes, let durationMs, let pruned):
+            Log.info("[DatabaseManager] Pre-migration backup created: \(url.lastPathComponent) (\(bytes) bytes, \(Int(durationMs))ms, pruned \(pruned))", category: .database)
+            queueMetricEvent(.dbBackupCreated, [
+                "fromVersion": fromVersion, "toVersion": toVersion,
+                "bytes": bytes, "ms": Int(durationMs), "pruned": pruned
+            ])
+        case .skippedInsufficientDisk(let required, let available):
+            Log.warning("[DatabaseManager] Pre-migration backup skipped: need \(required) bytes free, have \(available)", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "low_disk", "fromVersion": fromVersion, "toVersion": toVersion,
+                "requiredBytes": required, "availableBytes": available
+            ])
+        case .skippedUnknownFreeSpace:
+            Log.warning("[DatabaseManager] Pre-migration backup skipped: could not determine free disk space", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "unknown_free_space", "fromVersion": fromVersion, "toVersion": toVersion
+            ])
+        case .failed(let reason):
+            Log.error("[DatabaseManager] Pre-migration backup failed (continuing with migration): \(reason)", category: .database)
+            queueMetricEvent(.dbBackupSkipped, [
+                "reason": "failed", "fromVersion": fromVersion, "toVersion": toVersion, "error": reason
+            ])
+        }
+    }
+
+    /// Queue a metric emitted before the `daily_metrics` table is known to exist.
+    private func queueMetricEvent(_ type: DailyMetricsQueries.MetricType, _ payload: [String: Any]) {
+        pendingMetricEvents.append((type, Date(), Self.metricJSON(payload)))
+    }
+
+    private func flushPendingMetricEvents() {
+        guard let db, !pendingMetricEvents.isEmpty else { return }
+        let events = pendingMetricEvents
+        pendingMetricEvents.removeAll()
+        for event in events {
+            // Best effort: a metric must never fail database initialization.
+            try? DailyMetricsQueries.recordEvent(
+                db: db, metricType: event.type, timestamp: event.timestamp, metadata: event.metadata
+            )
+        }
+    }
+
+    /// Best-effort metric write from background maintenance work.
+    private func recordInternalMetric(_ type: DailyMetricsQueries.MetricType, _ payload: [String: Any]) {
+        guard let db else { return }
+        try? DailyMetricsQueries.recordEvent(db: db, metricType: type, metadata: Self.metricJSON(payload))
+    }
+
+    private nonisolated static func metricJSON(_ payload: [String: Any]) -> String? {
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - Private Helpers
@@ -3717,7 +4332,8 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Set encryption key for database using SQLCipher PRAGMA key
     /// NOTE: This requires SQLCipher to be compiled into the SQLite3 library
-    private func setEncryptionKey() async throws {
+    @discardableResult
+    private func setEncryptionKey() async throws -> String? {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
@@ -3731,7 +4347,7 @@ public actor DatabaseManager: DatabaseProtocol {
         // SQLCipher will operate as regular SQLite when no key is provided on a new/plaintext database.
         if !encryptionEnabled {
             Log.debug("[DatabaseManager] Database encryption disabled - no key set", category: .database)
-            return
+            return nil
         }
 
         // TODO(master-key-recovery): When DB encryption is formally integrated into the
@@ -3771,10 +4387,11 @@ public actor DatabaseManager: DatabaseProtocol {
             Log.error("[DatabaseManager] Failed to set database encryption key: \(message)", category: .database)
             Log.warning("[DatabaseManager] SQLCipher may not be available - falling back to unencrypted database", category: .database)
             // Don't throw - fall back to unencrypted database
-            return
+            return nil
         }
 
         Log.debug("[DatabaseManager] Database encryption key set successfully", category: .database)
+        return keyHex
     }
 
     private func verifyFTS5RuntimeSupport() throws {
@@ -4032,10 +4649,13 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
 
+        // DAT-04: Prune rows where frame no longer exists OR is no longer pending (processingStatus != 0)
         let sql = """
             DELETE FROM processing_queue
-            WHERE frameId IN (
-                SELECT id FROM frame WHERE processingStatus != 0
+            WHERE NOT EXISTS (
+                SELECT 1 FROM frame
+                WHERE frame.id = processing_queue.frameId
+                  AND frame.processingStatus = 0
             );
         """
 
@@ -4185,6 +4805,46 @@ public actor DatabaseManager: DatabaseProtocol {
         return Int(sqlite3_column_int(stmt, 0))
     }
 
+    /// Drop-oldest queue relief: delete `processing_queue` rows so at most `maxDepth`
+    /// rows remain, lowest-priority then oldest-enqueued evicted first.
+    /// Priority-aware to match `dequeueFrameForProcessing`'s own
+    /// `ORDER BY priority DESC, enqueuedAt ASC` precedent: without this, eviction by
+    /// `enqueuedAt` alone can drop newly-enqueued, ordinary-priority live-capture frames
+    /// while sparing an older, lower-priority backlog-recovery batch that was inserted
+    /// more recently, silently losing frames that would otherwise dequeue first.
+    /// Removes bookkeeping rows only — frame and OCR data are untouched, and
+    /// still-pending frames can be re-enqueued later.
+    /// - Returns: Number of queue rows dropped.
+    @discardableResult
+    public func dropOldestQueuedFrames(maxDepth: Int) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        guard maxDepth >= 0 else { return 0 }
+
+        let sql = """
+            DELETE FROM processing_queue
+            WHERE id IN (
+                SELECT id FROM processing_queue
+                ORDER BY priority ASC, enqueuedAt ASC
+                LIMIT MAX(0, (SELECT COUNT(*) FROM processing_queue) - ?)
+            );
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_bind_int(stmt, 1, Int32(maxDepth))
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        return Int(sqlite3_changes(db))
+    }
+
     /// Get count of frames that are pending or currently processing (status 0, 1, or rewrite-processing 6)
     public func getPendingFrameCount() async throws -> Int {
         guard let db = db else {
@@ -4286,6 +4946,50 @@ public actor DatabaseManager: DatabaseProtocol {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
+
+        var frameIDs: [Int64] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            frameIDs.append(sqlite3_column_int64(stmt, 0))
+        }
+
+        return frameIDs
+    }
+
+    /// Get up to `limit` frame IDs currently marked permanently failed (processingStatus = 3),
+    /// lowest-ID-above-`afterFrameID` first, excluding frames pending deletion. Used by
+    /// FrameProcessingQueue's gradual backlog recovery (`topUpFailedFrameBacklogIfEligible`)
+    /// to give frames that exhausted their retries -- most commonly while the OCR circuit
+    /// breaker was open -- another shot at OCR once it's healthy again.
+    ///
+    /// - Parameter afterFrameID: Only return frames with `id` strictly greater than this.
+    ///   The caller advances this as a rotating cursor across successive calls so a small,
+    ///   fixed set of permanently-broken frames (lowest ID, never fixed by a retry) can't
+    ///   sort first on every call and starve the rest of the backlog from ever getting a
+    ///   turn. Pass 0 (the default) to start from the lowest failed ID.
+    public func getFailedFrameIDs(limit: Int, afterFrameID: Int64 = 0) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        guard limit > 0 else { return [] }
+
+        let sql = """
+            SELECT id FROM frame
+            WHERE processingStatus = 3
+              AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion')
+              AND id > ?
+            ORDER BY id ASC
+            LIMIT ?;
+        """
+
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        sqlite3_bind_int64(stmt, 1, afterFrameID)
+        sqlite3_bind_int(stmt, 2, Int32(limit))
 
         var frameIDs: [Int64] = []
         while sqlite3_step(stmt) == SQLITE_ROW {

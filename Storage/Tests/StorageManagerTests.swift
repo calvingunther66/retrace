@@ -1565,6 +1565,40 @@ final class StorageManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testAppendFramePreservesDurableVideoStateWrittenByUpdateDurableVideoState() async throws {
+        let root = makeTempRoot()
+        let walRoot = root.appendingPathComponent("wal", isDirectory: true)
+        let walManager = WALManager(walRoot: walRoot)
+        try await walManager.initialize()
+
+        let videoID = VideoSegmentID(value: 315)
+        var session = try await walManager.createSession(videoID: videoID)
+        let frame = makeCapturedFrame(
+            width: 64,
+            height: 64,
+            bytesPerRow: 64 * 4,
+            imageByteCount: 64 * 64 * 4,
+            timestamp: Date(timeIntervalSince1970: 1_720_002_000)
+        )
+        try await walManager.appendFrame(frame, to: &session)
+        try await walManager.updateDurableVideoState(
+            videoID: videoID,
+            readableFrameCount: 1,
+            durableVideoFileSizeBytes: 4_096
+        )
+
+        // `session` still holds the pre-update (zero) durable fields; the next append
+        // must not write them back over the values the encoder just made durable.
+        try await walManager.appendFrame(frame, to: &session)
+
+        let sidecar = try loadWALMetadata(from: session.sessionDir)
+        XCTAssertEqual(sidecar.frameCount, 2)
+        XCTAssertEqual(sidecar.durableReadableFrameCount, 1)
+        XCTAssertEqual(sidecar.durableVideoFileSizeBytes, 4_096)
+
+        try? FileManager.default.removeItem(at: root)
+    }
+
     func testListActiveSessionsRepairsZeroedMetadataSidecar() async throws {
         let root = makeTempRoot()
         let walRoot = root.appendingPathComponent("wal", isDirectory: true)

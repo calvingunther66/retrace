@@ -42,7 +42,7 @@ final class OCRCircuitBreakerTests: XCTestCase {
         _ = breaker.recordTimeout()
         XCTAssertTrue(breaker.isOpen)
 
-        // Recovery is process-restart-only, by design -- a later success
+        // Recovery only happens through an explicit reset() -- a late success
         // must not silently re-enable a Vision pipeline we believe is wedged.
         breaker.recordSuccess()
         XCTAssertTrue(breaker.isOpen)

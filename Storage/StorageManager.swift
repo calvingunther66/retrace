@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Darwin
 import Foundation
+import ImageIO
 import Shared
 import CoreMedia
 
@@ -154,7 +155,11 @@ fileprivate func rollbackInterruptedSegmentRewriteIfNeededOnDisk(
 
 fileprivate func removeItemIfExistsOnDisk(at url: URL) {
     guard FileManager.default.fileExists(atPath: url.path) else { return }
-    try? FileManager.default.removeItem(at: url)
+    do {
+        try FileManager.default.removeItem(at: url)
+    } catch {
+        Log.warning("[StorageManager] Failed to remove item at \(url.path): \(error.localizedDescription)", category: .storage)
+    }
 }
 
 fileprivate actor SegmentRewriteExecutor {
@@ -355,27 +360,33 @@ fileprivate actor SegmentRewriteExecutor {
         var framesWithPTS: [(pts: CMTime, image: CGImage)] = []
         let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
+        // One transient CIImage/CGImage per PTS iteration; the sample buffer
+        // and CI intermediates are released immediately each lap so only the
+        // stored CGImage per PTS survives (no per-frame duplicates held).
         while let sampleBuffer = trackOutput.copyNextSampleBuffer() {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                Log.warning(
-                    "[StorageManager] Skipping frame - no image buffer at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)",
-                    category: .storage
-                )
-                continue
+            defer { CMSampleBufferInvalidate(sampleBuffer) }
+            let decoded: (pts: CMTime, image: CGImage)? = autoreleasepool {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                    Log.warning(
+                        "[StorageManager] Skipping frame - no image buffer at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)",
+                        category: .storage
+                    )
+                    return nil
+                }
+                let ciImage = CIImage(cvPixelBuffer: imageBuffer)
+                guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
+                    Log.warning(
+                        "[StorageManager] Failed to create CGImage at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)",
+                        category: .storage
+                    )
+                    return nil
+                }
+                return (pts, cgImage)
             }
-
-            let ciImage = CIImage(cvPixelBuffer: imageBuffer)
-            guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
-                Log.warning(
-                    "[StorageManager] Failed to create CGImage at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)",
-                    category: .storage
-                )
-                continue
+            if let decoded {
+                framesWithPTS.append(decoded)
             }
-
-            framesWithPTS.append((pts: pts, image: cgImage))
         }
 
         if reader.status == .failed {
@@ -1164,22 +1175,27 @@ public actor StorageManager: StorageProtocol {
             )
         }
 
+        // One transient CIImage/CGImage per PTS iteration using the shared
+        // context; sample buffer and CI intermediates released immediately.
         while let sampleBuffer = trackOutput.copyNextSampleBuffer() {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-
-            guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                Log.warning("[StorageManager] Skipping frame - no image buffer at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)", category: .storage)
-                continue
+            defer { CMSampleBufferInvalidate(sampleBuffer) }
+            let decoded: (pts: CMTime, image: CGImage)? = autoreleasepool {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+                guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                    Log.warning("[StorageManager] Skipping frame - no image buffer at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)", category: .storage)
+                    return nil
+                }
+                // Convert CVPixelBuffer to CGImage using shared context
+                let ciImage = CIImage(cvPixelBuffer: imageBuffer)
+                guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
+                    Log.warning("[StorageManager] Failed to create CGImage at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)", category: .storage)
+                    return nil
+                }
+                return (pts, cgImage)
             }
-
-            // Convert CVPixelBuffer to CGImage using shared context
-            let ciImage = CIImage(cvPixelBuffer: imageBuffer)
-            guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else {
-                Log.warning("[StorageManager] Failed to create CGImage at PTS \(String(format: "%.3f", pts.seconds))s, segment \(segmentID)", category: .storage)
-                continue
+            if let decoded {
+                framesWithPTS.append(decoded)
             }
-
-            framesWithPTS.append((pts: pts, image: cgImage))
         }
 
         // Check for read errors
@@ -1212,7 +1228,7 @@ public actor StorageManager: StorageProtocol {
         return decodedFrames
     }
 
-    /// Convert CGImage to JPEG data
+    /// Convert CGImage to JPEG data (direct CGImageDestination bridge; no NSImage intermediate)
     private func convertCGImageToJPEG(_ cgImage: CGImage) throws -> Data {
         let bridgeToken = beginVideoDecodingTransientBytes(
             bucket: .appKitBridge,
@@ -1227,10 +1243,25 @@ public actor StorageManager: StorageProtocol {
             )
         }
 
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        guard let tiffData = nsImage.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData),
-              let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+        // Direct ImageIO bridge: single CGImage retained for this call, no
+        // NSImage/tiff/bitmap intermediates, released immediately on return.
+        let jpegData: Data? = autoreleasepool {
+            guard let mutableData = CFDataCreateMutable(kCFAllocatorDefault, 0) else { return nil as Data? }
+            guard let destination = CGImageDestinationCreateWithData(
+                mutableData,
+                "public.jpeg" as CFString,
+                1,
+                nil
+            ) else { return nil as Data? }
+            CGImageDestinationAddImage(
+                destination,
+                cgImage,
+                ["kCGImageDestinationLossyCompressionQuality": 0.8] as CFDictionary
+            )
+            guard CGImageDestinationFinalize(destination) else { return nil as Data? }
+            return mutableData as Data
+        }
+        guard let jpegData else {
             throw StorageError.fileReadFailed(path: "", underlying: "Failed to convert CGImage to JPEG")
         }
         return jpegData
@@ -1238,7 +1269,12 @@ public actor StorageManager: StorageProtocol {
 
     static func makeBGRAData(from image: CGImage) throws -> Data {
         do {
-            return try BGRAImageUtilities.makeData(from: image)
+            // Pooled path reuses the shared colorspace/bitmap-info (see
+            // BGRAImageUtilities); wrapped so the transient context is
+            // released immediately instead of lingering per-PTS frame.
+            return try autoreleasepool {
+                try BGRAImageUtilities.makeData(from: image)
+            }
         } catch {
             throw StorageError.fileReadFailed(path: "", underlying: "Failed to create BGRA bitmap context")
         }
@@ -1284,6 +1320,17 @@ public actor StorageManager: StorageProtocol {
             segmentPathCache.removeValue(forKey: id.value)
         }
 
+        // Fast path: native segment IDs are millisecond-epoch timestamps (+ a small
+        // counter), so the day-bucketed chunks/{yyyymm}/{dd}/{id} path can be derived
+        // directly and probed before paying for a full recursive tree scan+stat of
+        // every segment file ever recorded. Also probe the adjacent day to cover IDs
+        // minted right at a UTC/local day boundary. Falls through to the full scan
+        // below for legacy/imported IDs that don't resolve to a plausible date.
+        if let fastPathMatch = await fastPathSegmentURL(for: id) {
+            segmentPathCache[id.value] = fastPathMatch
+            return fastPathMatch
+        }
+
         // Cache miss - enumerate directory
         let files = try await directoryManager.listAllSegmentFiles()
         // CRITICAL: Use exact match, not substring! Files are named with Int64 ID (e.g., "1768624554519")
@@ -1298,6 +1345,33 @@ public actor StorageManager: StorageProtocol {
             return match
         }
         throw StorageError.fileNotFound(path: id.stringValue)
+    }
+
+    /// Attempts to resolve a segment's path directly from its ID-derived date bucket
+    /// (native segment IDs are millisecond-epoch timestamps + a small counter),
+    /// checking both extensionless and `.mp4`-suffixed filenames on the ID's own day
+    /// and the adjacent days (to cover IDs minted right at a UTC/local day boundary).
+    /// Returns nil on a miss (never throws) so callers fall back to the full scan.
+    private func fastPathSegmentURL(for id: VideoSegmentID) async -> URL? {
+        // Guard against implausible values (e.g. small autoincrement IDs from Rewind
+        // imports) so we don't waste probes on a date that can't be right.
+        let plausibleMinMillis: Int64 = 946_684_800_000 // 2000-01-01
+        guard id.value >= plausibleMinMillis else { return nil }
+
+        let date = Date(timeIntervalSince1970: Double(id.value) / 1000.0)
+        let candidateDates = [date, date.addingTimeInterval(-86_400), date.addingTimeInterval(86_400)]
+
+        for candidateDate in candidateDates {
+            let base = await directoryManager.candidateSegmentURL(for: id, date: candidateDate)
+            if FileManager.default.fileExists(atPath: base.path) {
+                return base
+            }
+            let mp4 = base.appendingPathExtension("mp4")
+            if FileManager.default.fileExists(atPath: mp4.path) {
+                return mp4
+            }
+        }
+        return nil
     }
 
     public func deleteSegment(id: VideoSegmentID) async throws {
@@ -1371,7 +1445,7 @@ public actor StorageManager: StorageProtocol {
             return 0
         }
 
-        // Count frames without fully decoding them
+        // Count frames without decompressing pixel buffers
         var frameCount = 0
         while trackOutput.copyNextSampleBuffer() != nil {
             frameCount += 1
@@ -1408,6 +1482,11 @@ public actor StorageManager: StorageProtocol {
             )
             assetURL = symlinkPath
         }
+        defer {
+            if assetURL != segmentURL {
+                try? FileManager.default.removeItem(at: assetURL)
+            }
+        }
 
         let asset = AVAsset(url: assetURL)
 
@@ -1415,16 +1494,12 @@ public actor StorageManager: StorageProtocol {
             return false
         }
 
-        // Create asset reader to check first frame's timestamp
+        // Create asset reader to check first frame's timestamp (nil outputSettings avoids decompressing)
         guard let reader = try? AVAssetReader(asset: asset) else {
             return false
         }
 
-        let outputSettings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ]
-
-        let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: outputSettings)
+        let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
         trackOutput.alwaysCopiesSampleData = false
 
         guard reader.canAdd(trackOutput) else {
@@ -1470,13 +1545,14 @@ public actor StorageManager: StorageProtocol {
     public func getTotalStorageUsed(includeRewind: Bool = false) async throws -> Int64 {
         var totalSize: Int64 = 0
 
-        // Retrace storage: chunks/ folder + retrace.db
+        // Retrace storage: chunks/ folder + retrace.db (including WAL/SHM)
         let retraceChunksURL = storageRootURL.appendingPathComponent("chunks", isDirectory: true)
         let retraceDbURL = storageRootURL.appendingPathComponent("retrace.db")
         let retraceChunksSize = calculateFolderSize(at: retraceChunksURL)
         totalSize += retraceChunksSize
 
-        totalSize += logicalFileSizeIfPresent(at: retraceDbURL)
+        // STO-01: Include database file and its associated -wal and -shm files
+        totalSize += databaseAndAuxiliaryFilesSize(at: retraceDbURL)
 
         // Rewind storage: only include if enabled
         if includeRewind {
@@ -1486,7 +1562,7 @@ public actor StorageManager: StorageProtocol {
             let rewindChunksSize = calculateFolderSize(at: rewindChunksURL)
             totalSize += rewindChunksSize
 
-            totalSize += logicalFileSizeIfPresent(at: rewindDbURL)
+            totalSize += databaseAndAuxiliaryFilesSize(at: rewindDbURL)
         }
 
         return totalSize
@@ -1612,6 +1688,16 @@ public actor StorageManager: StorageProtocol {
             return 0
         }
         return Int64(fileSize)
+    }
+
+    /// STO-01: Calculates combined size of a SQLite database and its companion -wal and -shm files.
+    private func databaseAndAuxiliaryFilesSize(at dbURL: URL) -> Int64 {
+        var total: Int64 = logicalFileSizeIfPresent(at: dbURL)
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        let shmURL = URL(fileURLWithPath: dbURL.path + "-shm")
+        total += logicalFileSizeIfPresent(at: walURL)
+        total += logicalFileSizeIfPresent(at: shmURL)
+        return total
     }
 
     public func getAvailableDiskSpace() async throws -> Int64 {

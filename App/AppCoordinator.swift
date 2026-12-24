@@ -257,12 +257,19 @@ public final class PipelineStatusHolder: @unchecked Sendable {
 /// This path is lossy by design: when disk/JPEG work falls behind, we prefer
 /// dropping older pending stills over retaining unbounded raw frame memory.
 actor TimelineStillDiskWriter {
+    struct CleanupPolicy: Sendable {
+        var interval: TimeInterval = 60
+        var maxAge: TimeInterval = 20 * 60
+        var maxBytes: Int64 = 2 * 1024 * 1024 * 1024
+    }
+
     struct Diagnostics: Sendable {
         var enqueuedCount = 0
         var writtenCount = 0
         var droppedCount = 0
         var failureCount = 0
         var terminatedEnqueueCount = 0
+        var cleanupCount = 0
     }
 
     private struct WriteRequest: Sendable {
@@ -273,14 +280,19 @@ actor TimelineStillDiskWriter {
     typealias DestinationResolver = @Sendable (Int64) -> URL
     typealias Encoder = @Sendable (CapturedFrame) throws -> Data
     typealias WarningLogger = @Sendable (String) -> Void
+    typealias ProcessingStatuses = @Sendable ([Int64]) async throws -> [Int64: Int]
 
     private let destinationResolver: DestinationResolver
     private let encoder: Encoder
     private let warningLogger: WarningLogger
+    private let cleanupPolicy: CleanupPolicy
+    private let processingStatuses: ProcessingStatuses
     private let stream: AsyncStream<WriteRequest>
     private let continuation: AsyncStream<WriteRequest>.Continuation
 
     private var workerTask: Task<Void, Never>?
+    private var cleanupTask: Task<Void, Never>?
+    private var lastCleanupUptime: TimeInterval?
     private var diagnostics = Diagnostics()
     private var isClosed = false
 
@@ -288,7 +300,9 @@ actor TimelineStillDiskWriter {
         bufferLimit: Int,
         destinationResolver: @escaping DestinationResolver,
         encoder: @escaping Encoder,
-        warningLogger: @escaping WarningLogger
+        warningLogger: @escaping WarningLogger,
+        cleanupPolicy: CleanupPolicy = CleanupPolicy(),
+        processingStatuses: @escaping ProcessingStatuses = { _ in [:] }
     ) {
         let (stream, continuation) = AsyncStream<WriteRequest>.makeStream(
             bufferingPolicy: .bufferingNewest(bufferLimit)
@@ -296,6 +310,8 @@ actor TimelineStillDiskWriter {
         self.destinationResolver = destinationResolver
         self.encoder = encoder
         self.warningLogger = warningLogger
+        self.cleanupPolicy = cleanupPolicy
+        self.processingStatuses = processingStatuses
         self.stream = stream
         self.continuation = continuation
     }
@@ -332,6 +348,9 @@ actor TimelineStillDiskWriter {
         }
 
         isClosed = true
+        // A large old cache must not hold shutdown hostage. The sweep checks cancellation
+        // between entries and after every database await; no further sweep can be scheduled.
+        cleanupTask?.cancel()
         continuation.finish()
         if let workerTask {
             await workerTask.value
@@ -350,31 +369,191 @@ actor TimelineStillDiskWriter {
         let destinationResolver = self.destinationResolver
         let encoder = self.encoder
         let warningLogger = self.warningLogger
-
         workerTask = Task.detached(priority: .utility) {
             for await request in stream {
+                let destinationURL = destinationResolver(request.frameID)
                 do {
-                    let destinationURL = destinationResolver(request.frameID)
                     let jpegData = try encoder(request.frame)
                     try FileManager.default.createDirectory(
                         at: destinationURL.deletingLastPathComponent(),
                         withIntermediateDirectories: true
                     )
                     try jpegData.write(to: destinationURL, options: [.atomic])
-                    await self.recordWriteSuccess()
+                    await self.recordWriteSuccess(directory: destinationURL.deletingLastPathComponent())
                 } catch {
                     await self.recordWriteFailure(
                         frameID: request.frameID,
                         error: error,
                         warningLogger: warningLogger
                     )
+                    // In particular, a full disk must not prevent the cleanup that frees space.
+                    await self.scheduleCleanupIfNeeded(directory: destinationURL.deletingLastPathComponent())
                 }
             }
         }
     }
 
-    private func recordWriteSuccess() {
+    private func scheduleCleanupIfNeeded(directory: URL) {
+        guard !isClosed, cleanupTask == nil else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard lastCleanupUptime.map({ uptime - $0 >= cleanupPolicy.interval }) ?? true else { return }
+        let policy = cleanupPolicy
+        let statuses = processingStatuses
+        let logger = warningLogger
+        cleanupTask = Task.detached(priority: .background) { [weak self] in
+            await Self.pruneCache(directory: directory, policy: policy, processingStatuses: statuses, warningLogger: logger)
+            await self?.didFinishCleanup()
+        }
+    }
+
+    private func didFinishCleanup() {
+        lastCleanupUptime = ProcessInfo.processInfo.systemUptime
+        cleanupTask = nil
+        diagnostics.cleanupCount += 1
+    }
+
+    private struct CacheEntry {
+        let url: URL
+        let frameID: Int64
+        let modified: Date
+        let bytes: Int64
+    }
+
+    /// The byte budget is best effort: unreadable/unknown frames are protected, even over budget.
+    /// Run independently of the still writer, query bounded batches, and never await this on shutdown.
+    nonisolated private static func pruneCache(
+        directory: URL,
+        policy: CleanupPolicy,
+        processingStatuses: ProcessingStatuses,
+        warningLogger: WarningLogger
+    ) async {
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]
+        var failureCount = 0
+        guard let files = manager.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants],
+            errorHandler: { _, _ in
+                failureCount += 1
+                return !Task.isCancelled
+            }
+        ) else {
+            warningLogger("[Timeline-DiskBuffer] Capture cache cleanup could not enumerate directory")
+            return
+        }
+
+        let cutoff = Date().addingTimeInterval(-policy.maxAge)
+        var retained: [CacheEntry] = []
+        var batch: [CacheEntry] = []
+        var totalBytes: Int64 = 0
+        var protectedBytes: Int64 = 0
+        var removedCount = 0
+        var removedBytes: Int64 = 0
+
+        func remove(_ entry: CacheEntry) -> Bool {
+            guard !Task.isCancelled else { return false }
+            do {
+                // The timeline may atomically replace an old cached image while we await the DB.
+                // Preserve replacements until a later sweep rather than unlinking a fresh preview.
+                var currentURL = entry.url
+                currentURL.removeAllCachedResourceValues()
+                let current = try currentURL.resourceValues(forKeys: keys)
+                guard current.isRegularFile == true, current.isSymbolicLink != true,
+                      current.contentModificationDate == entry.modified,
+                      current.fileSize == Int(entry.bytes) else { return false }
+                try manager.removeItem(at: entry.url)
+                removedCount += 1
+                removedBytes += entry.bytes
+                return true
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+                return true // Timeline cleanup removed it concurrently.
+            } catch {
+                failureCount += 1
+                return false
+            }
+        }
+
+        func processBatch() async throws {
+            try Task.checkCancellation()
+            let statuses = try await processingStatuses(batch.map(\.frameID))
+            try Task.checkCancellation()
+            for entry in batch {
+                try Task.checkCancellation()
+                totalBytes += entry.bytes
+                // Status 4 has no readable video yet. Unknown rows/statuses and in-progress
+                // rewrites are also retained. Lookup failure aborts the sweep without guessing.
+                guard let status = statuses[entry.frameID], [0, 1, 2, 3, 7, 8].contains(status) else {
+                    protectedBytes += entry.bytes
+                    continue
+                }
+                if entry.modified < cutoff, remove(entry) {
+                    totalBytes -= entry.bytes
+                } else {
+                    retained.append(entry)
+                }
+            }
+            batch.removeAll(keepingCapacity: true)
+            await Task.yield()
+        }
+
+        do {
+            for case let url as URL in files {
+                try Task.checkCancellation()
+                guard url.pathExtension == "jpg",
+                      let frameID = Int64(url.deletingPathExtension().lastPathComponent) else { continue }
+                do {
+                    let values = try url.resourceValues(forKeys: keys)
+                    guard values.isRegularFile == true, values.isSymbolicLink != true,
+                          let modified = values.contentModificationDate,
+                          let size = values.fileSize else { continue }
+                    batch.append(CacheEntry(url: url, frameID: frameID, modified: modified, bytes: Int64(size)))
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                    continue
+                } catch {
+                    failureCount += 1
+                }
+                if batch.count >= 128 { try await processBatch() }
+            }
+            if !batch.isEmpty { try await processBatch() }
+            try Task.checkCancellation()
+
+            if totalBytes > policy.maxBytes {
+                // Recheck eligibility in bounded batches before size eviction: a rewrite may
+                // have begun since enumeration. Most recent entries are evicted last.
+                let oldestFirst = retained.sorted { $0.modified < $1.modified }
+                for offset in stride(from: 0, to: oldestFirst.count, by: 128) {
+                    guard totalBytes > policy.maxBytes else { break }
+                    try Task.checkCancellation()
+                    let candidates = oldestFirst[offset..<min(offset + 128, oldestFirst.count)]
+                    let statuses = try await processingStatuses(candidates.map(\.frameID))
+                    try Task.checkCancellation()
+                    for entry in candidates {
+                        guard totalBytes > policy.maxBytes else { break }
+                        guard let status = statuses[entry.frameID], [0, 1, 2, 3, 7, 8].contains(status) else { continue }
+                        if remove(entry) { totalBytes -= entry.bytes }
+                    }
+                    await Task.yield()
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            warningLogger("[Timeline-DiskBuffer] Capture cache cleanup stopped: \(error); preserving unchecked stills")
+            return
+        }
+        if removedCount > 0 || totalBytes > policy.maxBytes {
+            Log.info("[Timeline-DiskBuffer] Capture cache cleanup removed=\(removedCount) reclaimedBytes=\(removedBytes) remainingBytes=\(totalBytes) protectedBytes=\(protectedBytes)", category: .app)
+        }
+        if failureCount > 0 {
+            warningLogger("[Timeline-DiskBuffer] Capture cache cleanup failures=\(failureCount); will retry on next sweep")
+        }
+    }
+
+    private func recordWriteSuccess(directory: URL) {
         diagnostics.writtenCount += 1
+        scheduleCleanupIfNeeded(directory: directory)
     }
 
     private func recordWriteFailure(
@@ -563,9 +742,11 @@ public actor AppCoordinator {
     private var hasCompletedCrashRecoverySinceLaunch = false
     private var orphanedFrameRecoveryTask: Task<Void, Never>?
 
-    // Periodic task to finalize orphaned videos (processingState stuck at 1)
     private var orphanedVideoCleanupTask: Task<Void, Never>?
+    /// Persists and links input events while the pipeline runs (created on first start).
+    private var inputEventWriter: InputEventWriter?
     private var dbStorageSnapshotTask: Task<Void, Never>?
+    private var resourcePressureObservationTask: Task<Void, Never>?
     private var lastLoggedDBStorageSnapshot: DBStorageSnapshotLogState?
     private static let pipelineMemoryLogInterval: TimeInterval = 5.0
     private static let memoryLedgerSummaryIntervalSeconds: TimeInterval = 30
@@ -600,6 +781,9 @@ public actor AppCoordinator {
             },
             warningLogger: { message in
                 Log.warning(message, category: .app)
+            },
+            processingStatuses: { frameIDs in
+                try await services.database.getFrameProcessingStatuses(frameIDs: frameIDs)
             }
         )
         Log.info("AppCoordinator created", category: .app)
@@ -607,7 +791,8 @@ public actor AppCoordinator {
 
     /// Convenience initializer with default configuration
     public init() {
-        self.services = ServiceContainer()
+        let services = ServiceContainer()
+        self.services = services
         self.timelineStillDiskWriter = TimelineStillDiskWriter(
             bufferLimit: Self.timelineStillWriterBufferLimit,
             destinationResolver: { frameID in
@@ -618,6 +803,9 @@ public actor AppCoordinator {
             },
             warningLogger: { message in
                 Log.warning(message, category: .app)
+            },
+            processingStatuses: { frameIDs in
+                try await services.database.getFrameProcessingStatuses(frameIDs: frameIDs)
             }
         )
         Log.info("AppCoordinator created with default services", category: .app)
@@ -759,6 +947,7 @@ public actor AppCoordinator {
     public func initialize() async throws {
         Log.info("Initializing AppCoordinator...", category: .app)
         try await services.initialize()
+        LaunchTrace.mark("coordinator.services")
 
         if await services.storage.isWALReady() {
             _ = scheduleCrashRecoveryIfNeeded(
@@ -776,15 +965,34 @@ public actor AppCoordinator {
 
         // Apply power-aware OCR settings
         await applyPowerSettings()
+        LaunchTrace.mark("coordinator.powerSettings")
+
+        // Start system-wide resource pressure monitoring (thermal, memory, footprint)
+        startResourcePressureObservation()
 
         // Start periodic orphaned video cleanup (runs every 60s)
         startOrphanedVideoCleanup()
+        LaunchTrace.mark("coordinator.resourceMonitors")
         await recordDBStorageSnapshot(reason: "initialize")
+        LaunchTrace.mark("coordinator.dbStorageSnapshot")
         startDBStorageSnapshotTask()
 
         // Log auto-start state for debugging
         let shouldAutoStart = Self.shouldAutoStartRecording()
         Log.info("Auto-start recording check: shouldAutoStartRecording=\(shouldAutoStart)", category: .app)
+
+        // Write structured launch diagnostic snapshot (once per process)
+        LaunchDiagnosticReporter.report(databasePath: AppPaths.databasePath)
+        LaunchTrace.mark("coordinator.launchDiagnosticReporter")
+
+        Log.event(
+            "coordinator.initialized",
+            category: .app,
+            metadata: [
+                "autoStart": "\(shouldAutoStart)",
+                "walReady": "\(await services.storage.isWALReady())"
+            ]
+        )
     }
 
     func runCrashRecoveryForTesting() async throws {
@@ -963,6 +1171,7 @@ public actor AppCoordinator {
 
         do {
             let batchSize = 500
+            let maxQueueDepth = ProcessingQueueConfig.default.maxQueueSize
             var totalEnqueued = 0
             var hasLoggedDiscovery = false
 
@@ -972,7 +1181,24 @@ public actor AppCoordinator {
                     return
                 }
 
-                let frameIDs = try await services.database.getPendingFrameIDsNotInQueue(limit: batchSize)
+                // Only enqueue as many frames as the queue actually has room for.
+                // Enqueueing a full batch regardless of capacity used to push the
+                // queue past maxQueueSize, which drop-oldest-trims it right back
+                // out (their processingStatus never changes), so the very same
+                // frames get rediscovered as "pending and not in queue" on the
+                // next iteration - an infinite enqueue/drop cycle that pegs the
+                // CPU and the DB actor. Waiting for headroom instead lets workers
+                // actually drain the queue between batches.
+                let currentDepth = try await queue.getQueueDepth()
+                let availableCapacity = maxQueueDepth - currentDepth
+                guard availableCapacity > 0 else {
+                    try? await Task.sleep(for: .seconds(5), clock: .continuous)
+                    continue
+                }
+
+                let frameIDs = try await services.database.getPendingFrameIDsNotInQueue(
+                    limit: min(batchSize, availableCapacity)
+                )
                 if frameIDs.isEmpty {
                     break
                 }
@@ -1171,16 +1397,20 @@ public actor AppCoordinator {
         }
 
         Log.info("Starting capture pipeline...", category: .app)
+        let startBegan = Date()
+        func elapsedMs() -> Int { Int(Date().timeIntervalSince(startBegan) * 1000) }
 
         // Join any in-flight crash recovery and ensure WAL writes are available
         // before we start capture.
         try await prepareForPipelineStart()
+        Log.info("[PIPELINE-START] storage/crash-recovery ready at +\(elapsedMs())ms", category: .app)
 
         // Check permissions before starting capture
         guard await services.capture.hasPermission() else {
             Log.error("Screen recording permission not granted", category: .app)
             throw AppError.permissionDenied(permission: "screen recording")
         }
+        Log.info("[PIPELINE-START] permission check passed at +\(elapsedMs())ms", category: .app)
 
         services.capture.onCaptureStopped = nil
         services.capture.onCaptureObserved = { timestamp, trigger in
@@ -1203,8 +1433,19 @@ public actor AppCoordinator {
             )
         }
 
+        // Input event logging: install the sinks before capture can emit anything.
+        let inputWriter = makeInputEventWriterIfNeeded()
+        services.capture.onInputEvent = { event in
+            await inputWriter.enqueue(event)
+        }
+        services.capture.onInputPreCaptureOutcome = { result in
+            await inputWriter.recordPreCapture(result)
+        }
+        await inputWriter.start()
+
         // Start screen capture
         try await services.capture.startCapture(config: await services.capture.getConfig())
+        Log.info("[PIPELINE-START] capture started at +\(elapsedMs())ms", category: .app)
 
         // Start permission monitoring to detect if user revokes permissions while recording
         await startPermissionMonitoring()
@@ -1262,6 +1503,7 @@ public actor AppCoordinator {
 
         // Stop screen capture
         try await services.capture.stopCapture()
+        await stopInputEventWriter()
 
         // ⚠️ RELEASE 2 ONLY
         // // Stop audio capture
@@ -1270,6 +1512,32 @@ public actor AppCoordinator {
         finalizePipelineStopped(persistState: persistState, clearCaptureTask: true)
 
         Log.info("Capture pipeline stopped successfully", category: .app)
+    }
+
+    private func makeInputEventWriterIfNeeded() -> InputEventWriter {
+        if let inputEventWriter { return inputEventWriter }
+
+        let capture = services.capture
+        let writer = InputEventWriter(
+            store: .database(services.database),
+            metrics: InputEventWriter.MetricsSink(
+                record: { [weak self] type, metadata in
+                    try? await self?.recordMetricEvent(metricType: type, metadata: metadata)
+                },
+                captureStats: {
+                    await capture.drainInputEventStats()
+                }
+            )
+        )
+        inputEventWriter = writer
+        return writer
+    }
+
+    /// Flush buffered input events, run a last link pass and detach the sinks.
+    private func stopInputEventWriter() async {
+        services.capture.onInputEvent = nil
+        services.capture.onInputPreCaptureOutcome = nil
+        await inputEventWriter?.stop()
     }
 
     private func suspendPipelineInfrastructure() async {
@@ -1347,6 +1615,7 @@ public actor AppCoordinator {
         // Stop periodic cleanup tasks
         stopOrphanedFrameRecovery()
         stopOrphanedVideoCleanup()
+        stopResourcePressureObservation()
         stopDBStorageSnapshotTask()
         await recordDBStorageSnapshot(reason: "shutdown")
         await timelineStillDiskWriter.shutdown()
@@ -1474,6 +1743,12 @@ public actor AppCoordinator {
             Log.warning("[AppCoordinator] processingQueue is nil, cannot apply power config", category: .app)
         }
 
+        // Keep the semantic indexer's app-exclusion policy in lockstep with OCR's, so a
+        // screenshot upload can never happen for an app the user excluded from OCR.
+        await services.semanticIndexer.updateAppFilterPolicy(
+            AppFilterPolicy(excludedBundleIDs: excludedBundleIDs, includedBundleIDs: includedBundleIDs)
+        )
+
         Log.info(
             "[AppCoordinator] Applied power settings: ocrEnabled=\(ocrEnabled), level=\(processingLevel), workers=\(workerCount), priority=\(taskPriority), maxFPS=\(maxFPS), preferBgProcessing=\(preferBackground), pauseOnBattery=\(pauseOnBattery), pauseOnLowPowerMode=\(pauseOnLowPowerMode), isLowPowerModeEnabled=\(isLowPowerModeEnabled), power=\(powerSource)",
             category: .app
@@ -1527,12 +1802,14 @@ public actor AppCoordinator {
             guard let self else { return }
             Log.info("[AppCoordinator] Listen-event access granted - retrying mouse click capture monitoring", category: .app)
             await self.services.capture.retryMouseClickMonitoringIfNeeded()
+            await self.services.capture.retryInputEventMonitoringIfNeeded()
         }
 
         PermissionMonitor.shared.onListenEventAccessRevoked = { [weak self] in
             guard let self else { return }
             Log.warning("[AppCoordinator] Listen-event access revoked - suspending mouse click capture monitoring", category: .app)
             await self.services.capture.suspendMouseClickMonitoringForPermissionLoss()
+            await self.services.capture.suspendInputEventMonitoringForPermissionLoss()
         }
 
         // Start the periodic permission check
@@ -1572,6 +1849,31 @@ public actor AppCoordinator {
     private func stopOrphanedVideoCleanup() {
         orphanedVideoCleanupTask?.cancel()
         orphanedVideoCleanupTask = nil
+    }
+
+    // MARK: - Resource Pressure Observation
+
+    private func startResourcePressureObservation() {
+        resourcePressureObservationTask?.cancel()
+        ResourcePressureMonitor.shared.start()
+
+        resourcePressureObservationTask = Task { [weak self] in
+            for await level in ResourcePressureMonitor.shared.pressureStream {
+                guard let self, !Task.isCancelled else { break }
+                if level == .critical {
+                    Log.warning("[AppCoordinator] Critical resource pressure — purging caches and running maintenance", category: .app)
+                    await self.purgeVideoDecodingCaches(reason: "resourcePressureCritical")
+                    OpenRouterCredentialsManager.clearMemoryCache()
+                    try? await self.runDatabaseMaintenance()
+                }
+            }
+        }
+        Log.info("[AppCoordinator] Resource pressure observation started", category: .app)
+    }
+
+    private func stopResourcePressureObservation() {
+        resourcePressureObservationTask?.cancel()
+        resourcePressureObservationTask = nil
     }
 
     // MARK: - DB Storage Snapshot Sampling
@@ -1735,6 +2037,10 @@ public actor AppCoordinator {
         var writersByResolution: [String: VideoWriterState] = [:]
         var pendingUnexpectedStop: PendingUnexpectedRecordingStop?
         var lastPipelineMemoryLogAt = Date.distantPast
+        // Once a segment's WAL/encoder frame indices desync (backpressure coalesce), the
+        // delta persists for the rest of that segment. Warn once per videoDBID instead of
+        // once per remaining frame (event-scoped logging per AGENTS.md).
+        var walDesyncWarnedVideoIDs: Set<Int64> = []
         stalledUnreadableWriterWarningVideoIDs.removeAll()
         let maxFramesPerSegment = 150
         let videoUpdateInterval = 5
@@ -1789,7 +2095,11 @@ public actor AppCoordinator {
                                 // DON'T clear pendingFrames here - they still need to be marked readable
                                 // when the fragment actually flushes to disk.
                                 for bufferedFrame in state.pendingFrames {
-                                    try? await processingQueue.enqueue(frameID: bufferedFrame.frameID)
+                                    do {
+                                        try await processingQueue.enqueue(frameID: bufferedFrame.frameID)
+                                    } catch {
+                                        Log.error("[Pipeline] Failed to enqueue buffered frame \(bufferedFrame.frameID) during timeline flush", context: error, category: .app)
+                                    }
                                 }
                             }
                         }
@@ -1899,15 +2209,46 @@ public actor AppCoordinator {
                 if let storageManager = services.storage as? StorageManager {
                     let walVideoID = await writerState.writer.segmentID
                     let walManager = await storageManager.getWALManager()
+
+                    // The WAL's physical frame index can drift from the encoder-side
+                    // frameIndexInSegment: WAL writes happen unconditionally before encoding, so a
+                    // backpressure-coalesced frame (WAL write succeeds, encode throws) advances the
+                    // WAL's index without advancing the encoder's. Key off the writer's own WAL-side
+                    // counter so registerFrameID never resolves frameID to a stale/wrong physical
+                    // frame after a coalesce.
+                    let walFrameIndex: Int
+                    if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
+                        walFrameIndex = (await incrementalWriter.walFrameCount) - 1
+                        if walFrameIndex != frameIndexInSegment,
+                           !walDesyncWarnedVideoIDs.contains(writerState.videoDBID) {
+                            walDesyncWarnedVideoIDs.insert(writerState.videoDBID)
+                            Log.warning(
+                                "[WAL] Frame index desync detected for videoDBID=\(writerState.videoDBID): " +
+                                    "WAL-side index=\(walFrameIndex) vs encoder-side index=\(frameIndexInSegment) " +
+                                    "(frameID=\(frameID)); a prior frame was likely coalesced under backpressure. " +
+                                    "Using the WAL-side index to avoid a stale OCR read. (Logged once per segment.)",
+                                category: .app
+                            )
+                        }
+                    } else {
+                        Log.error(
+                            "[WAL] Writer for videoDBID=\(writerState.videoDBID) is not an IncrementalSegmentWriter; " +
+                                "cannot resolve the WAL-side frame index for frame \(frameID). Falling back to the " +
+                                "encoder-side index \(frameIndexInSegment), which can desync after a backpressure coalesce.",
+                            category: .app
+                        )
+                        walFrameIndex = frameIndexInSegment
+                    }
+
                     do {
                         try await walManager.registerFrameID(
                             videoID: walVideoID,
                             frameID: frameID,
-                            frameIndex: frameIndexInSegment
+                            frameIndex: walFrameIndex
                         )
                     } catch {
                         Log.warning(
-                            "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(frameIndexInSegment)): \(error)",
+                            "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(walFrameIndex)): \(error)",
                             category: .app
                         )
                     }
@@ -2104,6 +2445,7 @@ public actor AppCoordinator {
                     )
                 }
             }
+            await stopInputEventWriter()
         }
 
         logPipelineMemorySnapshot(writersByResolution: writersByResolution, reason: "pipeline-ending")
@@ -3142,6 +3484,16 @@ public actor AppCoordinator {
         return await queue.getStatistics()
     }
 
+    /// User-initiated OCR pipeline restart ("Restart OCR" button) — recovers from a stalled
+    /// OCR pipeline without restarting the whole app. See
+    /// `FrameProcessingQueue.restartOCRPipeline()` for what this does and its limits.
+    public func restartOCRPipeline() async throws {
+        guard let queue = await services.processingQueue else {
+            throw ProcessingError.ocrFailed(underlying: "Processing queue is not available")
+        }
+        try await queue.restartOCRPipeline()
+    }
+
     /// Get current power state for monitoring display
     nonisolated public func getCurrentPowerState() -> (source: PowerStateMonitor.PowerSource, isPaused: Bool) {
         let snapshot = OCRPowerSettingsSnapshot.fromDefaults()
@@ -3197,6 +3549,78 @@ public actor AppCoordinator {
         )
     }
 
+    /// Force restarts the AI visual semantic indexer, resetting stalled frames and cleaning orphaned requests.
+    @discardableResult
+    public func forceRestartSemanticIndexer(resetFailedFrames: Bool = true) async -> (resetFrameCount: Int, cleanedRequestCount: Int) {
+        Log.info("[AppCoordinator] Force restarting semantic indexer", category: .app)
+        let result = await services.semanticIndexer.forceRestart(resetFailedFrames: resetFailedFrames)
+        try? await recordMetricEvent(
+            metricType: .semanticIndexRestartRequests,
+            metadata: "resetFrameCount=\(result.resetFrameCount),cleanedRequestCount=\(result.cleanedRequestCount)"
+        )
+        return result
+    }
+
+    /// Get current AI visual semantic-indexing progress for the System Monitor.
+    public func getSemanticIndexStatistics() async -> SemanticIndexStatistics? {
+        guard let detailed = try? await services.database.getSemanticIndexDetailedProgress() else {
+            return nil
+        }
+
+        // Same UTC-day boundary SemanticIndexer uses for its own budget accounting, so the
+        // number shown here always matches what actually governs throttling.
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(identifier: "UTC")!
+        let dayStartMs = Int64(utcCalendar.startOfDay(for: Date()).timeIntervalSince1970 * 1000)
+        let visualRequestsToday = (try? await services.database.countVisualIndexingSemanticRequestsToday(utcDayStartMs: dayStartMs)) ?? 0
+        let searchRequestsToday = (try? await services.database.countSearchSemanticRequestsToday(utcDayStartMs: dayStartMs)) ?? 0
+
+        let defaults = UserDefaults(suiteName: OpenRouterCredentialsManager.settingsSuiteName) ?? .standard
+        let isEnabled = defaults.bool(forKey: OpenRouterCredentialsManager.semanticIndexingEnabledDefaultsKey)
+
+        let statusInfo = await services.semanticIndexer.getStatusInfo()
+
+        return SemanticIndexStatistics(
+            indexed: detailed.indexed,
+            eligibleTotal: detailed.eligibleTotal,
+            backfillRequestsToday: visualRequestsToday,
+            dailyBackfillBudget: SemanticIndexer.dailyBackfillBudget,
+            searchRequestsToday: searchRequestsToday,
+            dailySearchBudget: SemanticIndexStatistics.defaultDailySearchBudget,
+            isEnabled: isEnabled,
+            status: statusInfo.status,
+            statusMessage: statusInfo.message,
+            failedCount: detailed.failed,
+            pendingCount: detailed.pending,
+            baselineIndexedCount: detailed.baselineIndexed,
+            deepIndexedCount: detailed.deepIndexed
+        )
+    }
+
+    /// Get the count of direct AI searches performed today against the dedicated 100-request quota.
+    public func getSearchRequestsTodayCount() async -> Int {
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(identifier: "UTC")!
+        let dayStartMs = Int64(utcCalendar.startOfDay(for: Date()).timeIntervalSince1970 * 1000)
+        return (try? await services.database.countSearchSemanticRequestsToday(utcDayStartMs: dayStartMs)) ?? 0
+    }
+
+    /// Record a timeline AI search dispatch in the budget tracker.
+    public func recordSearchRequest(frameIDs: [Int64]) async -> Int64? {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return try? await services.database.recordSearchRequestDispatch(frameIDs: frameIDs, requestedAtMs: nowMs)
+    }
+
+    /// Update the outcome of a timeline AI search request.
+    public func updateSearchRequestOutcome(requestID: Int64, status: String, httpStatus: Int?, errorMessage: String?) async {
+        try? await services.database.updateSearchRequestOutcome(
+            requestRowID: requestID,
+            status: status,
+            httpStatus: httpStatus,
+            errorMessage: errorMessage
+        )
+    }
+
     // MARK: - Search Interface
 
     /// Get distinct app bundle IDs from the database for filter UI.
@@ -3232,6 +3656,138 @@ public actor AppCoordinator {
 
         // Fallback to native FTS search
         return try await services.search.search(query: query)
+    }
+
+    /// Search tailored for building "Ask AI" context from a raw natural-language question — see
+    /// `SearchManager.searchForAIContext` doc comment. Deliberately bypasses the DataAdapter/
+    /// Rewind routing above: this is a best-effort context-rescue fallback for the AI feature,
+    /// not the user-facing search path, so going straight to native FTS keeps it simple.
+    public nonisolated func searchForAIContext(question: String, filters: SearchFilters = .none, limit: Int = 30) async throws -> SearchResults {
+        try await services.search.searchForAIContext(question: question, filters: filters, limit: limit)
+    }
+
+    /// Plans a natural-language question (scope + facets + recency) and retrieves compact evidence for it.
+    /// This is the primary context builder for "Ask AI"; the cognitive/OR-search paths remain as fallbacks.
+    public nonisolated func retrieveAIEvidence(question: String, apps: [AIQueryApp]) async -> AIEvidencePack {
+        var names: [String: String] = [:]
+        for app in apps { names[app.bundleID] = names[app.bundleID] ?? app.name }
+        let plan = AIQueryPlanner.plan(question: question, now: Date(), apps: apps)
+        let retriever = AIEvidenceRetriever(database: services.database, ftsEngine: services.ftsEngine, appNames: names, memory: AISearchMemory.shared)
+        let pack = await retriever.retrieve(plan: plan)
+
+        let meta: [String: Any] = [
+            "planner": plan.planner,
+            "facets": plan.facets.count,
+            "evidenceFrames": pack.evidence.count,
+            "scoped": !plan.apps.isEmpty,
+            "memoryHits": pack.usedHints.count,
+            "recency": plan.recency == .latest ? "latest" : "any",
+            "ms": Int(pack.timingsMs["total"] ?? 0)
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: meta), let json = String(data: data, encoding: .utf8) {
+            try? await services.database.recordMetricEvent(metricType: .aiSearchRetrieval, metadata: json)
+        }
+        return pack
+    }
+
+    /// Builds a navigable `SearchResult` for a frame cited by Ask AI that is not in the visible results list
+    /// (the agent finds frames on its own, so they are not part of the user's current search).
+    public nonisolated func searchResult(forFrameID frameID: Int64, snippet: String) async -> SearchResult? {
+        guard let frame = try? await services.database.getFrame(id: FrameID(value: frameID)) else { return nil }
+        return SearchResult(
+            id: frame.id, timestamp: frame.timestamp, snippet: snippet, matchedText: snippet,
+            relevanceScore: 1, metadata: frame.metadata, segmentID: frame.segmentID,
+            videoID: frame.videoID, frameIndex: frame.frameIndexInSegment, source: frame.source
+        )
+    }
+
+    /// Tool-using Ask-AI path: the model isolates an app, searches for words, reads frames and answers.
+    /// Throws on any failure so the caller can fall back to the planner/retriever pipeline.
+    public nonisolated func runAIAgent(
+        question: String,
+        apps: [AIQueryApp],
+        apiKey: String,
+        model: String,
+        onStatus: @escaping @Sendable (String) -> Void
+    ) async throws -> AIAgentResult {
+        let start = Date()
+        let tools = AIAgentTools(database: services.database, ftsEngine: services.ftsEngine, apps: apps)
+        let agent = AIScreenAgent(tools: tools, apiKey: apiKey, model: model)
+        do {
+            let result = try await agent.run(question: question, onStatus: onStatus)
+            let meta = "{\"outcome\":\"success\",\"toolCalls\":\(result.toolCalls),\"modelCalls\":\(result.modelCalls),\"framesShown\":\(result.frames.count),\"ms\":\(Int(Date().timeIntervalSince(start) * 1000))}"
+            try? await services.database.recordMetricEvent(metricType: .aiSearchAgent, metadata: meta)
+            return result
+        } catch {
+            let meta = "{\"outcome\":\"failed\",\"toolCalls\":0,\"modelCalls\":0,\"framesShown\":0,\"ms\":\(Int(Date().timeIntervalSince(start) * 1000))}"
+            try? await services.database.recordMetricEvent(metricType: .aiSearchAgent, metadata: meta)
+            throw error
+        }
+    }
+
+    /// When the first retrieval pass matched a part of the question weakly, ask the model for better search
+    /// vocabulary (it sees the question + statistics, never screen text) and retrieve again. Bounded: at most 2
+    /// rounds, 20s per call, and any failure returns the original pack unchanged.
+    public nonisolated func refineAIEvidence(pack: AIEvidencePack, apps: [AIQueryApp], answerModel: String) async -> AIEvidencePack {
+        let weakBefore = pack.weakFacets.count
+        guard weakBefore > 0 else { return pack }
+
+        // Refinement only needs search vocabulary (no screen text), which Apple's on-device model can produce for
+        // free and offline; fall back to OpenRouter only when on-device is unavailable or disabled.
+        let providerSetting = UserDefaults.standard.string(forKey: "aiAnswerProvider") ?? "auto"
+        let transport: any AIChatTransport
+        if providerSetting != "openrouter", OnDeviceLanguageModel.isAvailable {
+            transport = OnDeviceTransport()
+        } else if providerSetting != "onDevice", let apiKey = OpenRouterCredentialsManager.getAPIKey(), !apiKey.isEmpty {
+            struct CloudTransport: AIChatTransport {
+                let apiKey: String
+                let model: String
+                func complete(system: String, user: String, maxTokens: Int) async throws -> String {
+                    try await OpenRouterClient().complete(system: system, user: user, apiKey: apiKey, model: model, maxTokens: maxTokens, timeout: 20)
+                }
+            }
+            let override = UserDefaults.standard.string(forKey: "aiRefinementModel")
+            transport = CloudTransport(apiKey: apiKey, model: (override?.isEmpty == false) ? override! : answerModel)
+        } else {
+            return pack
+        }
+
+        var names: [String: String] = [:]
+        for app in apps { names[app.bundleID] = names[app.bundleID] ?? app.name }
+        let retriever = AIEvidenceRetriever(database: services.database, ftsEngine: services.ftsEngine, appNames: names, memory: AISearchMemory.shared)
+
+        let start = Date()
+        let refined = await AIQueryRefiner.refine(pack: pack, retriever: retriever, transport: transport, knownApps: apps, rounds: 2)
+        let meta = "{\"weakBefore\":\(weakBefore),\"weakAfter\":\(refined.weakFacets.count),\"evidenceBefore\":\(pack.evidence.count),\"evidenceAfter\":\(refined.evidence.count),\"ms\":\(Int(Date().timeIntervalSince(start) * 1000)),\"onDevice\":\(transport is OnDeviceTransport)}"
+        try? await services.database.recordMetricEvent(metricType: .aiSearchRefinement, metadata: meta)
+        return refined
+    }
+
+    /// After an answer: learn "where/with which words this kind of question gets answered" from the frames the model
+    /// actually cited (and that covered the facet), and give feedback to any learned hint that was applied.
+    public nonisolated func learnFromAIAnswer(pack: AIEvidencePack, citedFrameIDs: Set<Int64>) async {
+        let total = try? await services.database.getFrameCount()
+        let learned = await AISearchMemory.shared.learn(
+            from: pack, citedFrameIDs: citedFrameIDs, ftsEngine: services.ftsEngine, totalDocuments: total
+        )
+        let meta = "{\"facetsLearned\":\(learned),\"citedFrames\":\(citedFrameIDs.count)}"
+        try? await services.database.recordMetricEvent(metricType: .aiSearchMemoryUpdate, metadata: meta)
+    }
+
+    /// Records the outcome of an Ask-AI answer (see `MetricType.aiSearchAnswer`).
+    public nonisolated func recordAIAnswerOutcome(outcome: String, cited: Int, source: String) async {
+        let meta = "{\"outcome\":\"\(outcome)\",\"cited\":\(cited),\"source\":\"\(source)\"}"
+        try? await services.database.recordMetricEvent(metricType: .aiSearchAnswer, metadata: meta)
+    }
+
+    /// Plans and retrieves structured episodic storyboard context via the Cognitive Memory System
+    public nonisolated func planAndRetrieveCognitiveContext(question: String, limit: Int = 30) async throws -> CognitiveStoryboardContext {
+        let reasoner = CognitiveReasoner(
+            database: services.database,
+            ftsEngine: services.ftsEngine,
+            entityMesh: EntityMeshManager(database: services.database)
+        )
+        return try await reasoner.planAndRetrieveContext(query: question, maxFrames: limit)
     }
 
     // MARK: - Frame Retrieval
@@ -4686,8 +5242,22 @@ public actor AppCoordinator {
             let task: Task<String?, Error>
         }
 
+        private struct BundleFailureBackoffState {
+            var consecutiveFailures: Int = 0
+            var nextAllowedAt: Date?
+        }
+
         private var inFlightByKey: [CaptureKey: Task<String?, Error>] = [:]
         private var inFlightByBundle: [String: BundleTaskState] = [:]
+        private var failureBackoffByBundle: [String: BundleFailureBackoffState] = [:]
+
+        private let baseBackoffSeconds: TimeInterval
+        private let maxBackoffSeconds: TimeInterval
+
+        init(baseBackoffSeconds: TimeInterval = 5.0, maxBackoffSeconds: TimeInterval = 120.0) {
+            self.baseBackoffSeconds = baseBackoffSeconds
+            self.maxBackoffSeconds = maxBackoffSeconds
+        }
 
         func capture(
             bundleID: String,
@@ -4701,6 +5271,15 @@ public actor AppCoordinator {
 
             if let existingTask = inFlightByKey[key] {
                 return try await existingTask.value
+            }
+
+            // A capture that just failed for this app (e.g. Automation permission
+            // denied) will fail again immediately on the very next click/frame -
+            // back off instead of spawning a fresh AppleScript subprocess on every
+            // single capture until this cools down.
+            let now = Date()
+            if let nextAllowedAt = failureBackoffByBundle[bundleID]?.nextAllowedAt, nextAllowedAt > now {
+                return nil
             }
 
             // Arc/Safari automation can time out when multiple in-page scripts hit the same
@@ -4727,7 +5306,22 @@ public actor AppCoordinator {
                     inFlightByBundle[bundleID] = nil
                 }
             }
-            return try await task.value
+
+            do {
+                let result = try await task.value
+                failureBackoffByBundle[bundleID] = nil
+                return result
+            } catch {
+                var backoff = failureBackoffByBundle[bundleID] ?? BundleFailureBackoffState()
+                backoff.consecutiveFailures += 1
+                let delay = min(
+                    maxBackoffSeconds,
+                    baseBackoffSeconds * pow(2.0, Double(max(0, backoff.consecutiveFailures - 1)))
+                )
+                backoff.nextAllowedAt = Date().addingTimeInterval(delay)
+                failureBackoffByBundle[bundleID] = backoff
+                throw error
+            }
         }
     }
 
@@ -5288,8 +5882,14 @@ public actor AppCoordinator {
         try await Task.detached(priority: .utility) {
             let startTime = CFAbsoluteTimeGetCurrent()
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = lines.flatMap { ["-e", $0] }
+            if let helperURL = AppPaths.appleScriptHelperExecutableURL() {
+                process.executableURL = helperURL
+                process.arguments = [lines.joined(separator: "\n")]
+            } else {
+                Log.warning("[InPageURL] Bundled AppleScript helper not found, falling back to /usr/bin/osascript (will show a Dock icon flash)", category: .app)
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = lines.flatMap { ["-e", $0] }
+            }
 
             let stdout = Pipe()
             let stderr = Pipe()
