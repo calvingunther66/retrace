@@ -461,9 +461,7 @@ public actor CGWindowListCapture {
         var redactionWindowOrder: [CGWindowID] = []
         var visibleWindowContext: VisibleWindowContext?
         var captureBlockReason: String?
-        let foregroundPID = await MainActor.run {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier
-        }
+        let foregroundPID = await windowServer.foregroundPID()
 
         // Get all on-screen windows
         let displayBounds = windowServer.displayBounds(displayID)
