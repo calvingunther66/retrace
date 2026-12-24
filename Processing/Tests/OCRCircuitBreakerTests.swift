@@ -48,6 +48,31 @@ final class OCRCircuitBreakerTests: XCTestCase {
         XCTAssertTrue(breaker.isOpen)
     }
 
+    func testVisionStuckReturningErrorsTripsTheBreakerAndResetClearsIt() {
+        let breaker = OCRCircuitBreaker(threshold: 2, errorThreshold: 3)
+        XCTAssertFalse(breaker.recordError())
+        XCTAssertFalse(breaker.recordError())
+        breaker.recordSuccess()
+        // One bad frame among good ones must never add up to a pause.
+        XCTAssertFalse(breaker.recordError())
+        XCTAssertFalse(breaker.recordError())
+        XCTAssertFalse(breaker.isOpen)
+        XCTAssertTrue(breaker.recordError())
+        XCTAssertTrue(breaker.isOpen)
+
+        breaker.reset()
+        XCTAssertFalse(breaker.isOpen)
+        XCTAssertFalse(breaker.recordError())
+    }
+
+    func testAnErrorEndsATimeoutStreak() {
+        let breaker = OCRCircuitBreaker(threshold: 2, errorThreshold: 3)
+        breaker.recordTimeout()
+        breaker.recordError()
+        XCTAssertFalse(breaker.recordTimeout())
+        XCTAssertFalse(breaker.isOpen)
+    }
+
     func testThresholdOneTripsOnFirstTimeout() {
         let breaker = OCRCircuitBreaker(threshold: 1)
         let tripped = breaker.recordTimeout()

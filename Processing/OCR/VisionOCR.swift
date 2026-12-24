@@ -792,9 +792,8 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
     ) async throws {
         guard !circuitBreaker.isOpen else {
             throw ProcessingError.ocrFailed(
-                underlying: "OCR circuit breaker open: Vision text recognition hung "
-                    + "\(circuitBreaker.threshold) times in a row and appears wedged in this "
-                    + "process. OCR is paused to stop leaking threads/memory; use Restart OCR, "
+                underlying: "OCR circuit breaker open: Vision text recognition repeatedly hung or "
+                    + "failed and appears wedged in this process. OCR is paused; use Restart OCR, "
                     + "or relaunch the app if that doesn't clear it."
             )
         }
@@ -889,7 +888,16 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
                 } catch {
                     timeoutWorkItem.cancel()
                     resumeGuard.fireOnce {
-                        if let liveGate { liveGate.recordSuccess() } else { circuitBreaker.recordSuccess() }
+                        if let liveGate {
+                            liveGate.recordSuccess()
+                        } else if circuitBreaker.recordError() {
+                            Log.error(
+                                "[VisionOCR] Circuit breaker OPEN after \(circuitBreaker.errorThreshold) consecutive errors "
+                                    + "-- Vision text recognition appears stuck in this process. OCR is paused and frames "
+                                    + "wait until the breaker is reset or the app is relaunched. Last error: \(error.localizedDescription)",
+                                category: .processing
+                            )
+                        }
                         continuation.resume(throwing: ProcessingError.ocrFailed(underlying: error.localizedDescription))
                     }
                 }

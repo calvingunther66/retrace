@@ -227,7 +227,7 @@ actor InputEventMonitor {
         }
         let delayMs = max(50, deadline - dependencies.nowMs() + 1)
         flushTask = Task { [weak self, nowMs = dependencies.nowMs] in
-            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            try? await Task.sleep(for: .milliseconds(delayMs), clock: .continuous)
             guard !Task.isCancelled else { return }
             await self?.flushIdleBursts(nowMs: nowMs())
         }

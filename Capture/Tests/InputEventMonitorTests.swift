@@ -41,7 +41,7 @@ private struct FakeContextProvider: InputContextProviding {
 
     func context(at point: CGPoint?, wantsElements: Bool) async -> InputContext {
         await calls.record(point, wantsElements)
-        if delayMs > 0 { try? await Task.sleep(nanoseconds: delayMs * 1_000_000) }
+        if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs), clock: .continuous) }
         return make(point, wantsElements)
     }
 }
@@ -117,7 +117,7 @@ final class InputEventMonitorTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if await condition() { return true }
-            try? await Task.sleep(nanoseconds: 5_000_000)
+            try? await Task.sleep(for: .milliseconds(5), clock: .continuous)
         }
         return await condition()
     }
