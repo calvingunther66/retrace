@@ -425,8 +425,10 @@ public actor ServiceContainer {
         Log.info("✓ Retention manager started", category: .app)
         LaunchTrace.mark("services.retention")
 
-        // 10b. AI visual semantic indexing is retired (unreliable provider, rate caps, never read by Ask AI):
-        // the indexer is intentionally not started. Existing descriptions stay in the database.
+        // 10b. Start semantic indexer (opt-in; polls but no-ops unless enabled in Settings)
+        await semanticIndexer.start()
+        Log.info("✓ Semantic indexer started", category: .app)
+        LaunchTrace.mark("services.semanticIndexer")
 
         // 11. Start archive manager (no-op unless archiveEnabled is set -- see ArchiveConfig.default)
         await archiveManager.start()
