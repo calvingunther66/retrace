@@ -197,6 +197,7 @@ retrace/
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
 │   ├── create-release.sh        # Release build + packaging helper
+│   ├── summarize_launch_traces.py # Summarize launch trace JSON (slowest phases, stalls, post-boot machine state)
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
 │   ├── analyze_ui_trace.py      # Summarises ~/Library/Logs/Retrace/ui-trace.jsonl (hitches, hot frames, storms, MARKs)
 │   ├── validate_sleep_wake_stability.sh # Sleep/wake soak validation workflow
@@ -213,6 +214,7 @@ retrace/
 │   ├── BGRAImageUtilities.swift # Shared BGRA conversion + patch extraction helpers
 │   ├── MasterKeyManager.swift   # Keychain-backed master key creation + recovery phrase export
 │   ├── OpenRouterCredentialsManager.swift # Keychain-backed OpenRouter API key management
+│   ├── LaunchTrace.swift        # Launch-phase timeline, boot context, machine snapshots, launch stall monitor -> ~/Library/Logs/Retrace/launch/*.json
 │   ├── ResourcePressureMonitor.swift # Reactive system memory, thermal, and footprint resource guard
 │   ├── ReversibleOCRScrambler.swift # Deterministic reversible OCR patch scrambling + text protection
 │   ├── Models/                  # Data types used across modules

@@ -304,6 +304,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let wakeResumeAttemptDelays: [Duration] = [.zero, .seconds(2), .seconds(5), .seconds(10)]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        LaunchTrace.beginLaunch()
         // Opt-in deep UI trace (RetraceUIDiagnostics default / RETRACE_UI_DIAGNOSTICS=1); no-op otherwise.
         UIDiagnostics.shared.startIfEnabled()
         // Check if another instance is already running. Relaunches still need to
@@ -361,11 +362,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func beginPostSingleInstanceLaunchSetup() {
+        LaunchTrace.mark("app.singleInstanceLock")
         TextInputContextMenuAutofillFilter.install()
         setupExternalDashboardRevealObserver()
         setupGhostAppLoggingObservers()
         installMainMenuIfNeeded(force: true)
         applyDockIconVisibilityPreference()
+        LaunchTrace.mark("app.preLaunchSetup")
         finishApplicationLaunch()
     }
 
@@ -381,6 +384,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Initialize the Sparkle updater for automatic updates
         UpdaterManager.shared.initialize()
         UpdaterManager.shared.checkForUpdatesOnStartup()
+        LaunchTrace.mark("app.sparkleUpdater")
 
         // Start main thread hang detection (writes emergency diagnostics if main thread freezes)
         MainThreadHangDetector.shared.start()
@@ -804,7 +808,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func initializeApp() async {
         // Pre-flight check: Ensure custom storage path is accessible (if set)
         let storagePathAvailable = await checkStoragePathAvailable()
+        LaunchTrace.mark("init.storagePathCheck")
         if !storagePathAvailable {
+            LaunchTrace.finish(reason: "storagePathUnavailable")
             return // User chose to quit or we're waiting for them to reconnect
         }
 
@@ -812,6 +818,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let wrapper = AppCoordinatorWrapper()
             self.coordinatorWrapper = wrapper
             try await wrapper.initialize(autoStartRecording: false)
+            LaunchTrace.mark("init.coordinatorWrapper")
             Log.info("[AppDelegate] Coordinator initialized successfully", category: .app)
 
             configureWatchdogAutoQuit()
@@ -826,6 +833,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             menuBar.setup()
             self.menuBarManager = menuBar
+            LaunchTrace.mark("init.menuBar")
 
             if UIDiagnostics.isEnabled {
                 HotkeyManager.shared.registerHotkey(key: "M", modifiers: [.control, .option, .command]) {
@@ -853,6 +861,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             // Configure the pause reminder window controller
             PauseReminderWindowController.shared.configure(coordinator: wrapper.coordinator)
+            LaunchTrace.mark("init.windowControllers")
 
             // Setup sleep/wake observers to properly handle segment tracking
             setupSleepWakeObservers()
@@ -860,6 +869,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Setup power settings change observer
             setupPowerSettingsObserver()
             ProcessCPUMonitor.shared.start()
+            LaunchTrace.mark("init.sleepWakeAndMonitors")
 
             Log.info("[AppDelegate] Menu bar and window controllers initialized", category: .app)
 
@@ -868,8 +878,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 coordinator: wrapper.coordinator,
                 autoStartRequested: launchRequestedAutoStart
             )
+            LaunchTrace.mark("init.masterKeyCheck")
             if launchRequestedAutoStart && shouldAllowLaunchAutoStart {
                 await wrapper.autoStartRecordingIfNeeded()
+                LaunchTrace.mark("init.autoStartRecording")
             } else if launchRequestedAutoStart {
                 Log.warning(
                     "[AppDelegate] Skipping launch auto-start because the missing master key flow was deferred",
@@ -906,9 +918,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Show dashboard on first launch (only if no deeplinks)
                 DashboardWindowController.shared.show()
             }
+            LaunchTrace.mark("init.dashboardShown")
+            // First main-queue turn after show approximates "window drawn".
+            DispatchQueue.main.async { LaunchTrace.finish(reason: "firstRunLoopTurnAfterShow") }
 
         } catch {
             Log.error("[AppDelegate] Failed to initialize: \(error)", category: .app)
+            LaunchTrace.finish(reason: "initializeFailed")
         }
     }
 
