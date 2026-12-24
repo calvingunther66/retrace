@@ -11236,14 +11236,21 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Open the URL in the default browser
-    public func openURLInBrowser() {
+    /// - Returns: `true` if the URL is a web address and was opened.
+    @discardableResult
+    public func openURLInBrowser() -> Bool {
         guard let box = urlBoundingBox,
-              let url = URL(string: box.url) else {
-            return
+              let url = CapturedURLPolicy.webURL(box.url) else {
+            return false
         }
 
-        NSWorkspace.shared.open(url)
-        Log.info("[URLBoundingBox] Opened URL in browser: \(box.url)", category: .ui)
+        let opened = NSWorkspace.shared.open(url)
+        if opened {
+            Log.info("[URLBoundingBox] Opened URL in browser: \(box.url)", category: .ui)
+        } else {
+            Log.warning("[URLBoundingBox] Failed to open URL in browser: \(box.url)", category: .ui)
+        }
+        return opened
     }
 
     /// Open the current frame's browser URL in the default browser.
@@ -11268,9 +11275,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             "[BrowserLinkOpen] resolved frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
             category: .ui
         )
-        guard let finalURL = URL(string: finalURLString) else {
+        guard let finalURL = CapturedURLPolicy.webURL(finalURLString) else {
             Log.warning(
-                "[BrowserLinkOpen] invalid final URL frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
+                "[BrowserLinkOpen] invalid or non-web final URL frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
                 category: .ui
             )
             return false
@@ -11599,7 +11606,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     @discardableResult
     public func openHyperlinkMatch(_ match: OCRHyperlinkMatch) -> Bool {
         guard let resolvedURLString = resolvedHyperlinkURLString(for: match),
-              let url = URL(string: resolvedURLString) else {
+              let url = CapturedURLPolicy.webURL(resolvedURLString) else {
             return false
         }
         let coordinator = self.coordinator
