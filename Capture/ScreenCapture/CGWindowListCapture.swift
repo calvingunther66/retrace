@@ -4,6 +4,12 @@ import AppKit
 import CoreImage
 import Shared
 
+// MARK: - Trace Logging Helpers
+
+private func traceCapture(_ message: String, file: String = #file, function: String = #function, line: Int = #line) {
+    Log.traceWithContext(message, category: .capture, file: file, function: function, line: line)
+}
+
 private enum CaptureScreenResidualMemoryLedger {
     private static let tracker = Tracker()
     private static let concurrentResidualTag = "concurrent.captureProcessing.observedResidual"
@@ -530,7 +536,7 @@ public actor CGWindowListCapture {
 
             // Check 1: Excluded app bundle IDs (check by bundle ID from PID)
             if let bundleID, config.excludedAppBundleIDs.contains(bundleID) {
-                Log.info("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))", category: .capture)
+                traceCapture("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))")
                 excludedIDs.insert(windowID)
                 redactedWindowIDs.insert(windowID)
                 if redactionContextByWindowID[windowID] == nil {
@@ -652,7 +658,7 @@ public actor CGWindowListCapture {
                             appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                         )
                     }
-                    Log.info("[Redaction] Redacting private/incognito window \(windowID) via \(sourceLabel)", category: .capture)
+                    traceCapture("[Redaction] Redacting private/incognito window \(windowID) via \(sourceLabel)")
                     continue
                 }
             }
@@ -670,7 +676,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                Log.info("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'", category: .capture)
+                traceCapture("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'")
                 continue
             }
 
@@ -690,7 +696,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                Log.info("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'", category: .capture)
+                traceCapture("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'")
                 continue
             }
 
@@ -740,7 +746,7 @@ public actor CGWindowListCapture {
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                 )
             }
-            Log.info("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'", category: .capture)
+            traceCapture("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'")
 
         }
 
@@ -897,13 +903,13 @@ public actor CGWindowListCapture {
     private func logCapturePauseIfNeeded(reason: String) {
         guard lastCaptureBlockReason != reason else { return }
         lastCaptureBlockReason = reason
-        Log.info("[CapturePause] Skipping capture while screen state is blocked (\(reason))", category: .capture)
+        traceCapture("[CapturePause] Skipping capture while screen state is blocked (\(reason))")
     }
 
     private func logCaptureResumeIfNeeded() {
         guard let previousReason = lastCaptureBlockReason else { return }
         lastCaptureBlockReason = nil
-        Log.info("[CapturePause] Resuming capture after blocked state ended (\(previousReason))", category: .capture)
+        traceCapture("[CapturePause] Resuming capture after blocked state ended (\(previousReason))")
     }
 
     nonisolated static func captureBlockReason(ownerName: String, bundleID: String?) -> String? {
@@ -995,7 +1001,7 @@ public actor CGWindowListCapture {
             // Non-zero layers are typically system windows that can break the API
             let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
             if layer != 0 {
-                Log.debug("[Filtering] Skipping window \(windowID) with layer \(layer)", category: .capture)
+                traceCapture("[Filtering] Skipping window \(windowID) with layer \(layer)")
                 continue
             }
 
@@ -1019,10 +1025,10 @@ public actor CGWindowListCapture {
 
         let displayBounds = CGDisplayBounds(displayID)
 
-        Log.info("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)", category: .capture)
-        Log.info("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)", category: .capture)
-        Log.info("[Filtering] Included window IDs: \(includedWindowIDs.prefix(10))...", category: .capture)
-        Log.info("[Filtering] Excluded window IDs: \(excludedWindowIDs)", category: .capture)
+        traceCapture("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)")
+        traceCapture("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)")
+        traceCapture("[Filtering] Included window IDs: \(includedWindowIDs.prefix(10))...")
+        traceCapture("[Filtering] Excluded window IDs: \(excludedWindowIDs)")
 
         // Log details about included windows (PRV-01: redact raw window names to protect privacy)
         for windowInfo in windowList {
@@ -1035,7 +1041,7 @@ public actor CGWindowListCapture {
                 let bounds = windowInfo[kCGWindowBounds as String] as? [String: Any]
                 let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? -1
                 let onScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool ?? false
-                Log.debug("[Filtering] Including window \(windowID): '\(safeName)' from \(owner), layer=\(layer), alpha=\(alpha), onScreen=\(onScreen), bounds=\(bounds ?? [:])", category: .capture)
+                traceCapture("[Filtering] Including window \(windowID): '\(safeName)' from \(owner), layer=\(layer), alpha=\(alpha), onScreen=\(onScreen), bounds=\(bounds ?? [:])")
             }
         }
 
@@ -1043,7 +1049,7 @@ public actor CGWindowListCapture {
         let windowNumbers: [NSNumber] = includedWindowIDs.map { NSNumber(value: $0) }
         let windowArray: CFArray = windowNumbers as CFArray
 
-        Log.info("[Filtering] Created CFArray with \(CFArrayGetCount(windowArray)) elements", category: .capture)
+        traceCapture("[Filtering] Created CFArray with \(CFArrayGetCount(windowArray)) elements")
 
         // If we already know array capture is broken on this system, skip straight to fallback
         if arrayCaptureBroken {
@@ -1056,7 +1062,7 @@ public actor CGWindowListCapture {
             windowArray: windowArray,
             imageOption: [.bestResolution]
         ) {
-            Log.info("[Filtering] SUCCESS with array capture: \(image.width)x\(image.height)", category: .capture)
+            traceCapture("[Filtering] SUCCESS with array capture: \(image.width)x\(image.height)")
             return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
         }
 
@@ -1181,13 +1187,13 @@ public actor CGWindowListCapture {
             // Add remaining visible regions to mask list
             for region in visibleRegions where region.width > 1 && region.height > 1 {
                 visibleExcludedRegions.append((window.windowID, region))
-                Log.debug("[Masking] Visible region for window \(window.windowID): \(region)", category: .capture)
+                traceCapture("[Masking] Visible region for window \(window.windowID): \(region)")
             }
         }
 
         // If no visible regions to mask, return the full capture
         if visibleExcludedRegions.isEmpty {
-            Log.info("[Masking] Excluded windows are fully occluded, no masking needed", category: .capture)
+            traceCapture("[Masking] Excluded windows are fully occluded, no masking needed")
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
@@ -1242,7 +1248,7 @@ public actor CGWindowListCapture {
         }
 
         if maskPaths.isEmpty {
-            Log.info("[Masking] Visible regions were too small after insetting, skipping blur masking", category: .capture)
+            traceCapture("[Masking] Visible regions were too small after insetting, skipping blur masking")
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
@@ -1270,7 +1276,7 @@ public actor CGWindowListCapture {
         }
 
         let visibleExcludedWindowIDs = Set(visibleExcludedRegions.map { $0.windowID })
-        Log.info("[Masking] Successfully masked \(visibleExcludedRegions.count) visible regions", category: .capture)
+        traceCapture("[Masking] Successfully masked \(visibleExcludedRegions.count) visible regions")
         return FilteredCaptureResult(image: maskedImage, visibleExcludedWindowIDs: visibleExcludedWindowIDs)
     }
 
