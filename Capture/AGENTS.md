@@ -33,7 +33,8 @@ Capture/
 │   ├── FrameDeduplicator.swift    # DeduplicationProtocol impl: sampled-pixel similarity (used in production)
 │   └── PerceptualHash.swift       # dHash helper; currently UNREFERENCED anywhere in the repo
 ├── Metadata/
-│   ├── AppInfoProvider.swift      # Frontmost app/window context (CGWindowList first, AX title fallback)
+│   ├── AppInfoProvider.swift      # Foreground app/window context (its CGWindowList window first, AX focused window fallback)
+│   ├── ForegroundWindowSelection.swift # Which window may supply frame metadata: foreground app only, no sharing indicator/automation helper
 │   ├── BrowserWindowMatcher.swift # Pure title + frame matching of a CGWindowList window to an AX window (unique or ambiguous)
 │   └── BrowserURLExtractor.swift  # Browser URL via AX, with BrowserURLAppleScriptCoordinator
 │                                  #   (cache, in-flight join, timeout/denied/syntax cooldowns)
@@ -58,6 +59,7 @@ Capture/
     ├── CaptureTriggerSchedulingTests.swift       # Scheduler priorities, settle delay, refractory, click/window-change races; MouseClickMonitorTests
     ├── DeduplicationTests.swift                  # FrameDeduplicator similarity/keep rules, mouse-movement keep rule
     ├── DisplaySwitchAXRegistryTests.swift        # AX callback token registry: stale/garbage refcons are inert (use-after-free regression)
+    ├── ForegroundWindowSelectionTests.swift      # Foreground-only attribution on a recorded window list
     ├── InputEventAggregatorTests.swift           # Click/scroll/shortcut/typing rules, secure-input discard, key-name table
     ├── InputEventMonitorTests.swift              # Monitor flow with fake tap + context, privacy policy, real-CGEvent -> RawInputEvent conversion
     ├── LiveInputContextProviderTests.swift       # Real display layout / window / geometry (no AX permission assumed)
@@ -150,7 +152,7 @@ Redacted frames are **kept** (with blurred patches over the redacted regions), n
 
 ### 5. Metadata
 
-- `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` prefers the topmost visible CGWindowList window on the capture display (so app/window context matches the captured pixels), then falls back to AX focused-window title.
+- `AppInfoProvider.getFrontmostAppInfo(includeBrowserURL:preferredDisplayID:)` describes the **foreground app**: its front eligible CGWindowList window on the capture display (`ForegroundWindowSelection`), then its AX focused window if that is on the display. A background process on top never supplies metadata. `CGWindowListCapture` applies the same rule to the frame's own app/window context.
 - **URLs are window-scoped.** `BrowserURLExtractor` reads the window `BrowserWindowMatcher` identifies, not the focused one. `getURL` returns nil if the window is uncertain; `getRedactionCandidateURLs` returns all plausible URLs and is for redaction only, never attribution.
 - `BrowserURLExtractor` strategy per browser (see its doc comment): Safari AXToolbar/AXTextField, Chromium AXDocument (+ `AXManualAccessibility`), Arc via AppleScript (active tab of the window with the same title; Vivaldi and app shims use the same script as a fallback), Firefox intentionally disabled, generic AXWebArea AXURL fallback. AppleScript calls go through `BrowserURLAppleScriptCoordinator` (cache, single in-flight runner per key, exponential timeout backoff, permission-denied/syntax-error cooldowns) and the `RetraceAppleScriptHelper` subprocess.
 
