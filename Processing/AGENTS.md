@@ -42,6 +42,7 @@ Processing/
     ├── PhraseLevelRedactionTests.swift        # Manual + automatic OCR phrase-level redaction coverage
     ├── VisionOCRWarmUpTests.swift             # Warm-up gate single-flight/reset semantics + breaker trip
     ├── OCRCircuitBreakerTests.swift           # Breaker threshold, streak reset, stays tripped until reset(), concurrent timeouts
+    ├── ProcessingManagerFrameIsolationTests.swift # Real Vision: two concurrent extraction loops never see each other's text
     ├── RewriteRetryPolicyTests.swift          # Bounded automatic rewrite retry coverage
     ├── SemanticFrameGrouperTests.swift        # Grouping caps/anchor/priority-order + backoff ladder
     ├── SemanticBatchControllerTests.swift     # Batch controller invariants on the real 600-request failure history
@@ -337,6 +338,12 @@ The live OCR pipeline does **not** queue raw `CapturedFrame` blobs in `Processin
 Capture persists frames first, then `FrameProcessingQueue` schedules OCR by `frameID`, loading
 image bytes from storage only when a worker is ready. Keep new queueing work in that style:
 bounded, storage-backed, and keyed by lightweight identifiers rather than in-memory frame data.
+
+`ProcessingManager` lets one frame at a time own the region-OCR state (`previousFrame` plus
+`FullFrameOCRCache`), because the actor reenters at every OCR `await` and two workers could otherwise
+mix cached text between frames. Anything new that reads or clears that state must go through
+`beginFrameExtraction()`/`endFrameExtraction()`. The wait must not throw on cancellation: the queue
+counts any error from `extractText` as a failed attempt.
 
 ### 5. Handling Different Image Formats
 
