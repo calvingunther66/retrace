@@ -2582,7 +2582,7 @@ struct DateSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ textField: FocusableTextField, context: Context) {
-        textField.stringValue = text
+        textField.applyBoundText(text)
         context.coordinator.updateCaretVisibility(
             for: textField,
             isCalendarSelected: isCalendarSelected()

@@ -88,6 +88,47 @@ final class FocusableTextInputSupportTests: XCTestCase {
         }
     }
 
+    func testViewUpdateKeepsUnfinishedInputMethodText() throws {
+        let window = KeyableWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 320, height: 60),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: FocusableTextInput(text: .constant(""), placeholder: "Before"))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        host.layoutSubtreeIfNeeded()
+
+        func textField(in view: NSView) -> FocusableTextField? {
+            (view as? FocusableTextField) ?? view.subviews.lazy.compactMap { textField(in: $0) }.first
+        }
+        let field = try XCTUnwrap(textField(in: host))
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.setMarkedText(
+            "に",
+            selectedRange: NSRange(location: 1, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(editor.hasMarkedText())
+
+        // The bound value lags behind the composition, as it does while typing Japanese.
+        host.rootView = FocusableTextInput(text: .constant(""), placeholder: "During")
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(field.placeholderString, "During", "The update must have reached the field")
+        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertEqual(editor.string, "に")
+
+        // Once the composition ends, the bound value applies again.
+        editor.unmarkText()
+        host.rootView = FocusableTextInput(text: .constant("bound"), placeholder: "After")
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(field.stringValue, "bound")
+    }
+
     private final class ClipboardSpyTextView: NSTextView {
         var didCopy = false
         var didPaste = false
