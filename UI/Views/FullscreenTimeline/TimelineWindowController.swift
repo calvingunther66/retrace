@@ -1006,12 +1006,26 @@ public class TimelineWindowController: NSObject {
         return generation
     }
 
+    /// A reopen that supersedes hide cleanup must still answer `hideAndWait` callers.
+    /// If a newer hide superseded it instead, that hide's own cleanup resumes them.
+    private func resumeHideWaitersIfReopened() {
+        switch presentationState {
+        case .showing, .visible:
+            hideCompletionCoordinator.resumeAll(hidden: false)
+        case .hiding, .hidden:
+            break
+        }
+    }
+
     private func finishHideTransitionCleanup(generation: UInt64) async {
         guard Self.shouldFinishHideTransitionCleanup(
             requestGeneration: generation,
             currentGeneration: coordinatorTimelineVisibilityGeneration,
             presentationState: presentationState
-        ) else { return }
+        ) else {
+            resumeHideWaitersIfReopened()
+            return
+        }
         // Mark timeline hidden before post-hide refresh so frame reads can use relaxed timing.
         await setCoordinatorTimelineVisibleIfCurrent(false, generation: generation)
 
@@ -1020,7 +1034,10 @@ public class TimelineWindowController: NSObject {
             requestGeneration: generation,
             currentGeneration: coordinatorTimelineVisibilityGeneration,
             presentationState: presentationState
-        ) else { return }
+        ) else {
+            resumeHideWaitersIfReopened()
+            return
+        }
 
         hideCompletionCoordinator.resumeAll(hidden: true)
 
@@ -1368,17 +1385,7 @@ public class TimelineWindowController: NSObject {
 
         // If we're in the middle of hiding, cancel the animation and snap back to visible
         if isHiding, let window = window {
-            isHiding = false
-            presentationState = .visible
-            // Cancel any running animation by setting duration to 0
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0
-                window.animator().alphaValue = 1
-            })
-            Self.setEmergencyTimelineVisible(true)
-            hideCompletionCoordinator.resumeAll(hidden: false)
-            startObservingApplicationActivation()
-            scheduleCoordinatorTimelineVisible(true)
+            resumeVisibleSessionCancellingHide(window: window)
             return
         }
 
@@ -1663,6 +1670,48 @@ public class TimelineWindowController: NSObject {
         deferredLiveActivationTask = nil
     }
 
+    /// Abandon an in-progress hide so its completion cannot act on the window that is being shown again.
+    private func cancelInProgressHide() {
+        guard isHiding else { return }
+        isHiding = false
+        isHidingToShowDashboard = false
+        hideCompletionCoordinator.resumeAll(hidden: false)
+    }
+
+    /// Reopen the timeline while it is still fading out. `hide()` has already torn down the
+    /// interactive session (event monitors, tape, focus, session metrics), so rebuild it here.
+    private func resumeVisibleSessionCancellingHide(window: NSWindow) {
+        cancelInProgressHide()
+        presentationState = .visible
+        // Cancel any running animation by setting duration to 0
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0
+            window.animator().alphaValue = 1
+        })
+        Self.setEmergencyTimelineVisible(true)
+
+        // hide() hands focus back to the previous app before the fade ends.
+        captureFocusRestoreTarget()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        startObservingApplicationActivation()
+        setupEventMonitors()
+
+        sessionStartTime = Date()
+        sessionScrubDistance = 0
+        if let viewModel = timelineViewModel {
+            viewModel.resetVisibleSessionScrubTracking()
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                viewModel.isTapeHidden = false
+            }
+            scheduleDeferredSearchOverlayRestoreIfNeeded(
+                viewModel: viewModel,
+                isLiveMode: viewModel.isInLiveMode
+            )
+        }
+        scheduleCoordinatorTimelineVisible(true)
+    }
+
     private static func preservedSearchOverlayRestoreDelayMs(isLiveMode: Bool) -> Int {
         isLiveMode ? liveSearchOverlayRestoreDelayMs : historicalSearchOverlayRestoreDelayMs
     }
@@ -1750,7 +1799,9 @@ public class TimelineWindowController: NSObject {
             window.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isHiding,
+                // Every reopen advances the generation. Do not also require `isHiding`: a window
+                // destroyed mid-fade clears it, and skipping cleanup then would leave capture paused.
+                guard let self,
                       self.coordinatorTimelineVisibilityGeneration == visibilityGenerationAtHide else { return }
                 let generation = self.applyHiddenState(
                     restorePreviousFocus: restorePreviousFocus,
@@ -2527,6 +2578,7 @@ public class TimelineWindowController: NSObject {
     /// Fade in the prepared window (called after data is loaded)
     private func fadeInPreparedWindow() {
         guard let window = window, let coordinator = coordinator else { return }
+        cancelInProgressHide()
         cancelWindowFadeIn(reason: "fadeInPreparedWindow")
 
         // Reattach SwiftUI view if it was detached (on hide, we remove it from superview to stop display cycle)
