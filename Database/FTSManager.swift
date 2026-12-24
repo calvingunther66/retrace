@@ -10,16 +10,29 @@ public actor FTSManager: FTSProtocol {
 
     private var db: OpaquePointer?
     private let databasePath: String
+    private let accessMode: AccessMode
+
+    /// How the FTS connection opens the database file.
+    public enum AccessMode: Sendable, Equatable {
+        /// Read-write, creating the file if missing. The app's long-standing behavior (the default).
+        case readWrite
+        /// `SQLITE_OPEN_READONLY` without `SQLITE_OPEN_CREATE`, for search-only callers such as the CLI
+        /// reading a snapshot. A missing file fails to open instead of becoming an empty database, and
+        /// `rebuildIndex()` / `optimizeIndex()` fail with a clear error instead of attempting to write.
+        case readOnly
+    }
 
     // MARK: - Initialization
 
-    public init(databasePath: String) {
+    public init(databasePath: String, accessMode: AccessMode = .readWrite) {
         self.databasePath = databasePath
+        self.accessMode = accessMode
     }
 
     /// Convenience initializer for in-memory database (testing)
     public init() {
         self.databasePath = ":memory:"
+        self.accessMode = .readWrite
     }
 
     /// Initialize the FTS manager (opens existing database connection)
@@ -28,10 +41,23 @@ public actor FTSManager: FTSProtocol {
 
         // Use sqlite3_open_v2 with SQLITE_OPEN_URI to support URI filenames like:
         // file:memdb_xxx?mode=memory&cache=shared (used by tests to share one in-memory DB)
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+        let flags: Int32
+        switch accessMode {
+        case .readWrite:
+            flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI
+        case .readOnly:
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+        }
         guard sqlite3_open_v2(expandedPath, &db, flags, nil) == SQLITE_OK else {
             let errorMsg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
+            // A failed open still allocates a handle that must be released.
+            sqlite3_close_v2(db)
+            db = nil
             throw DatabaseError.connectionFailed(underlying: errorMsg)
+        }
+        if accessMode == .readOnly, let db {
+            // Search-only callers may race the app's writer; wait briefly instead of failing instantly.
+            sqlite3_busy_timeout(db, 5_000)
         }
 
         SQLiteRuntimeDiagnostics.log(label: "FTSManager/open", db: db)
@@ -284,6 +310,21 @@ public actor FTSManager: FTSProtocol {
         return sql
     }
 
+    public func documentFrequency(query: String) async throws -> Int? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
+        }
+        let sql = "SELECT COUNT(*) FROM searchRanking WHERE searchRanking MATCH ?"
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_bind_text(statement, 1, query, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
     public func getMatchCount(query: String, filters: SearchFilters) async throws -> Int {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
@@ -371,6 +412,12 @@ public actor FTSManager: FTSProtocol {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
         }
+        guard accessMode == .readWrite else {
+            throw DatabaseError.queryFailed(
+                query: "searchRanking rebuild",
+                underlying: "FTS manager was opened read-only"
+            )
+        }
 
         // Rebuild the FTS index from scratch
         let sql = "INSERT INTO searchRanking(searchRanking) VALUES('rebuild');"
@@ -390,6 +437,12 @@ public actor FTSManager: FTSProtocol {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "FTS database not initialized")
         }
+        guard accessMode == .readWrite else {
+            throw DatabaseError.queryFailed(
+                query: "searchRanking optimize",
+                underlying: "FTS manager was opened read-only"
+            )
+        }
 
         // Optimize the FTS index (merge segments)
         let sql = "INSERT INTO searchRanking(searchRanking) VALUES('optimize');"
@@ -408,7 +461,12 @@ public actor FTSManager: FTSProtocol {
     // MARK: - Private Helpers
 
     private func buildSearchQuery(filters: SearchFilters) -> String {
-        // Rewind-compatible join pattern: searchRanking → doc_segment → frame → segment
+        // Rewind-compatible join pattern: searchRanking → doc_segment → frame → segment.
+        // PERF: FTS5 must drive this join. The previous form joined a derived table
+        // `(SELECT frameId, MAX(docid) FROM doc_segment GROUP BY frameId)` first, which made SQLite
+        // scan every frame and do one FTS5 rowid+MATCH lookup per row (~35s on a 157k-frame DB for
+        // a query matching 3.5k rows). Keeping "latest doc per frame" as a correlated filter lets
+        // MATCH produce the candidates first (~0.1s).
         // FTS table stores content directly (no external content table needed for search)
         var sql = """
             SELECT
@@ -417,14 +475,11 @@ public actor FTSManager: FTSProtocol {
                 f.videoId, f.videoFrameIndex,
                 snippet(searchRanking, -1, '<mark>', '</mark>', '...', 16) AS snippet
             FROM searchRanking
-            JOIN (
-                SELECT frameId, MAX(docid) AS docid
-                FROM doc_segment
-                GROUP BY frameId
-            ) ds ON searchRanking.rowid = ds.docid
+            JOIN doc_segment ds ON ds.docid = searchRanking.rowid
             JOIN frame f ON ds.frameId = f.id
             JOIN segment s ON f.segmentId = s.id
             WHERE searchRanking MATCH ?
+              AND ds.docid = (SELECT MAX(d2.docid) FROM doc_segment d2 WHERE d2.frameId = ds.frameId)
             """
 
         // Add time filters (using frame.createdAt)
@@ -465,14 +520,11 @@ public actor FTSManager: FTSProtocol {
         var sql = """
             SELECT COUNT(*)
             FROM searchRanking
-            JOIN (
-                SELECT frameId, MAX(docid) AS docid
-                FROM doc_segment
-                GROUP BY frameId
-            ) ds ON searchRanking.rowid = ds.docid
+            JOIN doc_segment ds ON ds.docid = searchRanking.rowid
             JOIN frame f ON ds.frameId = f.id
             JOIN segment s ON f.segmentId = s.id
             WHERE searchRanking MATCH ?
+              AND ds.docid = (SELECT MAX(d2.docid) FROM doc_segment d2 WHERE d2.frameId = ds.frameId)
             """
 
         if filters.startDate != nil {

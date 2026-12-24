@@ -14,8 +14,8 @@ public enum FrameQueries {
     static func insert(db: OpaquePointer, frame: FrameReference) throws -> Int64 {
         let sql = """
             INSERT INTO frame (
-                createdAt, imageFileName, segmentId, videoId, videoFrameIndex, isStarred, redactionReason, capture_trigger, processingStatus
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 4);
+                createdAt, imageFileName, segmentId, videoId, videoFrameIndex, isStarred, redactionReason, capture_trigger, displayId, processingStatus
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 4);
             """
 
         var statement: OpaquePointer?
@@ -59,6 +59,13 @@ public enum FrameQueries {
         // redactionReason: nullable, set when frame pixels were intentionally redacted
         bindTextOrNull(statement, 7, frame.metadata.redactionReason)
         bindTextOrNull(statement, 8, frame.metadata.captureTrigger?.rawValue)
+
+        // displayId: which display the frame shows (0 = unknown, stored as NULL)
+        if frame.metadata.displayID != 0 {
+            sqlite3_bind_int64(statement, 9, Int64(frame.metadata.displayID))
+        } else {
+            sqlite3_bind_null(statement, 9)
+        }
 
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw DatabaseError.queryFailed(
@@ -172,7 +179,6 @@ public enum FrameQueries {
     ) throws {
         let sanitizedState = sanitizeInPageURLState(state, frameId: frameId)
         let sanitizedRows = sanitizeInPageURLRows(rows, frameId: frameId)
-        try ensureInPageURLSchema(db: db)
         try beginTransaction(db: db)
         do {
             try deleteInPageURLRows(db: db, frameId: frameId)
@@ -191,7 +197,6 @@ public enum FrameQueries {
 
     /// Get resolved in-page URL rows for a frame.
     static func getInPageURLRows(db: OpaquePointer, frameId: Int64) throws -> [FrameInPageURLRow] {
-        try ensureInPageURLSchema(db: db)
         let sql = """
             SELECT r.ord, t.url, r.nid
             FROM frame_in_page_url r
@@ -227,7 +232,6 @@ public enum FrameQueries {
     }
 
     static func getInPageURLState(db: OpaquePointer, frameId: Int64) throws -> FrameInPageURLState? {
-        try ensureInPageURLSchema(db: db)
         let sql = """
             SELECT mousePosition, scrollPosition, videoCurrentTime
             FROM frame
@@ -905,6 +909,46 @@ public enum FrameQueries {
         return try parseFrameRow(statement: statement!)
     }
 
+    /// Batched variant of `getByID`: one `IN (...)` query per chunk instead of one query per ID.
+    static func getByIDs(db: OpaquePointer, ids: [FrameID]) throws -> [FrameID: FrameReference] {
+        var result: [FrameID: FrameReference] = [:]
+        let uniqueIDs = Array(Set(ids.map(\.value)))
+        // Stay well under SQLite's bound-variable limit (999 on older builds).
+        let chunkSize = 500
+        var start = 0
+        while start < uniqueIDs.count {
+            let chunk = Array(uniqueIDs[start..<min(start + chunkSize, uniqueIDs.count)])
+            start += chunkSize
+
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let sql = """
+                SELECT f.id, f.createdAt, f.segmentId, f.videoId, f.videoFrameIndex, f.isStarred, f.encodedAt,
+                       f.redactionReason, f.capture_trigger, s.bundleID, s.windowName, s.browserUrl, f.mousePosition
+                FROM frame f
+                LEFT JOIN segment s ON f.segmentId = s.id
+                WHERE f.id IN (\(placeholders));
+                """
+
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(
+                    query: sql,
+                    underlying: String(cString: sqlite3_errmsg(db))
+                )
+            }
+            for (index, value) in chunk.enumerated() {
+                sqlite3_bind_int64(statement, Int32(index + 1), value)
+            }
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let frame = try parseFrameRow(statement: statement!)
+                result[frame.id] = frame
+            }
+        }
+        return result
+    }
+
     // MARK: - Select by Time Range
 
     static func getByTimeRange(
@@ -1209,17 +1253,42 @@ public enum FrameQueries {
             return 0
         }
 
+        // Chunked batches: one transaction per chunk bounds WAL growth and
+        // lock hold time under retention pressure. Net effect is identical to
+        // a single transaction — every requested frame ID is still deleted.
+        var deleted = 0
+        var offset = frameIDs.startIndex
+        while offset < frameIDs.endIndex {
+            let end = frameIDs.index(offset, offsetBy: DatabaseConfig.retentionDeleteBatchSize, limitedBy: frameIDs.endIndex) ?? frameIDs.endIndex
+            try deleteFrameIDChunk(db: db, frameIDs: Array(frameIDs[offset..<end]))
+            deleted += frameIDs.distance(from: offset, to: end)
+            offset = end
+        }
+        return deleted
+    }
+
+    private static func deleteFrameIDChunk(db: OpaquePointer, frameIDs: [Int64]) throws {
         let managesOwnTransaction = sqlite3_get_autocommit(db) != 0
         if managesOwnTransaction {
             try beginTransaction(db: db)
         }
 
         do {
-            for frameID in frameIDs {
-                try FTSQueries.deleteForFrame(db: db, frameId: frameID)
-                try SemanticIndexQueries.deleteDescriptions(db: db, frameIDs: [frameID])
-                try deleteFrameRow(db: db, frameID: frameID)
-            }
+            // Batched once per chunk instead of once per frame: both already accept/can accept
+            // the whole chunk and build a single `IN (...)` query, so there's no need to issue
+            // one prepare/bind/step round trip per individual frame ID here.
+            try FTSQueries.deleteForFrames(db: db, frameIds: frameIDs)
+            try SemanticIndexQueries.deleteDescriptions(db: db, frameIDs: frameIDs)
+
+            try deleteFrameRows(db: db, frameIDs: frameIDs)
+
+            // None of the V21 cognitive-memory tables (episode_frame,
+            // entity_mention, keyframe_vector_metadata, memory_entity,
+            // entity_association, cognitive_episode) has an FK to frame, so
+            // this manual-delete path must clean them up explicitly too -
+            // same cleanup RetentionManager's time-based path runs, applied
+            // to exactly the frames this chunk just deleted.
+            try CognitiveMemoryQueries.cleanupOrphanedCMSData(db: db, deletedFrameIDs: frameIDs)
 
             if managesOwnTransaction {
                 try commitTransaction(db: db)
@@ -1230,12 +1299,12 @@ public enum FrameQueries {
             }
             throw error
         }
-
-        return frameIDs.count
     }
 
-    private static func deleteFrameRow(db: OpaquePointer, frameID: Int64) throws {
-        let sql = "DELETE FROM frame WHERE id = ?;"
+    private static func deleteFrameRows(db: OpaquePointer, frameIDs: [Int64]) throws {
+        guard !frameIDs.isEmpty else { return }
+        let placeholders = Array(repeating: "?", count: frameIDs.count).joined(separator: ", ")
+        let sql = "DELETE FROM frame WHERE id IN (\(placeholders));"
         var statement: OpaquePointer?
         defer {
             sqlite3_finalize(statement)
@@ -1248,7 +1317,9 @@ public enum FrameQueries {
             )
         }
 
-        sqlite3_bind_int64(statement, 1, frameID)
+        for (index, frameID) in frameIDs.enumerated() {
+            sqlite3_bind_int64(statement, Int32(index + 1), frameID)
+        }
 
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw DatabaseError.queryFailed(
