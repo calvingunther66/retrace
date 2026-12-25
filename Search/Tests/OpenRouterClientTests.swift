@@ -38,6 +38,20 @@ final class OpenRouterClientTests: XCTestCase {
         XCTAssertEqual(error.localizedDescription, "Failed to parse OpenRouter completion response")
     }
 
+    func testProviderErrorsKeepTheReasonTheyCameWith() throws {
+        let body = #"{"error": {"code": 503, "message": "Provider returned error", "metadata": {"provider_name": "Nvidia", "raw": "ResourceExhausted:\n  Worker limit reached"}}}"#
+        let data = try XCTUnwrap(body.data(using: .utf8))
+
+        for code in [429, 502, 503] {
+            let text = OpenRouterClient.friendlyError(
+                statusCode: code, parsedMessage: OpenRouterClient.parseErrorMessage(from: data), model: "some/model")
+            XCTAssertTrue(text.contains("Provider returned error [Nvidia: ResourceExhausted: Worker limit reached]"), text)
+        }
+        let embedded = OpenRouterClient.unparseableCompletionError(data: data, model: "some/model")
+        XCTAssertEqual(embedded.code, 503)
+        XCTAssertTrue(embedded.localizedDescription.contains("Worker limit reached"))
+    }
+
     func testNonJSONBodyFallsBackToGenericMessageWithoutThrowing() throws {
         let data = try XCTUnwrap("not json at all".data(using: .utf8))
 

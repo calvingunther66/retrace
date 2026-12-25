@@ -86,7 +86,9 @@ final class VectorSearchFilteringTests: XCTestCase {
         let parsed = try parser.parse(rawQuery: "app:Chrome budget \"quarterly forecast\" -draft after:2024-01-01")
         XCTAssertEqual(SearchManager.vectorQueryText(for: parsed), "budget quarterly forecast")
 
-        let operatorsOnly = try parser.parse(rawQuery: "app:Chrome -draft")
+        // The parser rejects these itself, so build one directly.
+        let operatorsOnly = ParsedQuery(
+            searchTerms: [], phrases: [], excludedTerms: ["draft"], appFilter: "Chrome", dateRange: (start: nil, end: nil))
         XCTAssertNil(SearchManager.vectorQueryText(for: operatorsOnly), "No content words means no vector query")
     }
 

@@ -20,7 +20,13 @@ public final class OpenRouterClient: Sendable {
               let message = error["message"] as? String else {
             return nil
         }
-        return message
+        // "Provider returned error" says nothing by itself: the provider's name and own words are in metadata.
+        guard let metadata = error["metadata"] as? [String: Any] else { return message }
+        let provider = (metadata["provider_name"] as? String).map { "\($0):" }
+        let raw = (metadata["raw"] as? String)?
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let detail = [provider, raw.map { String($0.prefix(300)) }].compactMap { $0 }.joined(separator: " ")
+        return detail.isEmpty ? message : "\(message) [\(detail)]"
     }
 
     /// Builds a diagnostic error for an HTTP 200 response whose body doesn't match the expected
@@ -38,8 +44,7 @@ public final class OpenRouterClient: Sendable {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let errorObj = json["error"] as? [String: Any] {
             let code = (errorObj["code"] as? Int) ?? 500
-            let message = errorObj["message"] as? String
-            let friendly = friendlyError(statusCode: code, parsedMessage: message, model: model)
+            let friendly = friendlyError(statusCode: code, parsedMessage: parseErrorMessage(from: data), model: model)
             return NSError(domain: "OpenRouterClient", code: code, userInfo: [
                 NSLocalizedDescriptionKey: friendly,
                 errorKindKey: "embedded200"
@@ -68,7 +73,9 @@ public final class OpenRouterClient: Sendable {
             let detail = parsedMessage ?? "The selected model\(modelHint) is temporarily overloaded."
             return "Rate limited — \(detail) Try again in a moment or switch to a different model."
         case 502, 503:
-            return "The upstream model provider\(modelHint) is temporarily unavailable. Try again shortly or select a different model."
+            // A 503 can also mean that no provider fits the request or the account's settings, so keep the reason.
+            let detail = parsedMessage.flatMap { $0.isEmpty ? nil : " (\(statusCode): \($0))" } ?? ""
+            return "The upstream model provider\(modelHint) is unavailable\(detail). Try again shortly or select a different model."
         case 408:
             return "Request timed out. The model\(modelHint) may be overloaded — try again or switch models."
         default:
