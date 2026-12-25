@@ -388,3 +388,15 @@ throw SearchError.modelLoadFailed(modelName: "MiniLM")
 - Autocomplete: <50ms
 - Indexing: <10ms per document
 - Semantic search: <500ms (acceptable since it's optional)
+
+---
+
+## Known Issues
+
+### Cloud frame descriptions fail: NVIDIA free endpoint outage (since 2026-12-18)
+
+- **Symptom**: every request to the default indexing model, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, fails with 503 or times out after 90 s. The last successful request was on 2026-12-17.
+- **Cause**: external. When routed through `openrouter/free`, NVIDIA's reply was `content safety screening is temporarily unavailable`. `nvidia/nemotron-3.5-super-vl:free` also returned 503. It is not a rate limit, and OpenRouter's status data still showed the endpoints as up.
+- **Impact**: new frames get no cloud description and stay queued. Capture, OCR, text search and on-device indexing are not affected.
+- **What to do**: nothing in code. The indexer retries at least every 20 minutes and resumes by itself. To avoid waiting, set another vision model in Settings; the free Gemma models returned 429 on every request on 2026-12-24, and `openrouter/auto` is billed.
+- **Check**: `SELECT id, status, httpStatus, errorMessage FROM semantic_index_requests ORDER BY id DESC LIMIT 5;`. Remove this entry once requests succeed again.
