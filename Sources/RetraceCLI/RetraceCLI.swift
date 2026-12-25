@@ -573,6 +573,27 @@ func cmdFrameImage(_ o: Options) async throws {
     out("{\"width\":\(encoded.width),\"height\":\(encoded.height),\"bytes\":\(encoded.data.count),\"format\":\"\(format.rawValue)\"}")
 }
 
+// MARK: - shared-copy
+
+/// Unlike the other commands this may point at the live database: the source is only opened read-only.
+func cmdSharedCopy(_ o: Options) async throws {
+    guard let source = o.flags["db"], let destination = o.flags["out"] else {
+        throw CLIError("shared-copy needs --db <retrace.db> --out <new file>")
+    }
+    let report = try await SharedSchemaCopy.write(
+        from: NSString(string: source).expandingTildeInPath, to: NSString(string: destination).expandingTildeInPath
+    )
+    out("source: \(report.sourceLayout.rawValue) schema \(report.sourceVersion) (not changed)")
+    out("copy:   \(destination), schema \(SharedSchemaCopy.sharedVersion); either app upgrades it when it opens it")
+    out("kept, row counts verified:")
+    for (table, count) in report.keptRows.sorted(by: { $0.key < $1.key }) where count > 0 { out("  \(table): \(count)") }
+    out("left out:")
+    for (table, count) in report.droppedRows.sorted(by: { $0.key < $1.key }) where count > 0 { out("  \(table): \(count)") }
+    if report.secondaryDisplayFrames > 0 {
+        out("note: \(report.secondaryDisplayFrames) frames of a second display will appear in line with the others in this fork")
+    }
+}
+
 @main
 struct RetraceCLI {
     static func main() async {
@@ -591,6 +612,7 @@ struct RetraceCLI {
             case "ask": try await cmdAsk(o)
             case "export": try await cmdExport(o)
             case "frame-image": try await cmdFrameImage(o)
+            case "shared-copy": try await cmdSharedCopy(o)
             default:
                 out("""
                 retrace-cli <command> --db <snapshot retrace.db> [--storage-dir <dir>]
@@ -610,6 +632,9 @@ struct RetraceCLI {
                          privacy-filtered input events + the frames around them -> events.jsonl, frames/, manifest.json
                   frame-image --video-path P --frame-index N --out FILE [--frame-rate R] [--chunks-root DIR] [--max-side 1280]
                          decode one frame (no DB); used by the MCP get_frame_image tool
+                  shared-copy --db <retrace.db> --out <new file>
+                         copy that both this fork and the official app can open (rolled back to the last schema they share);
+                         leaves out the AI indexes and input events. The source is only read, so it may be the live database
                 """)
             }
         } catch {
